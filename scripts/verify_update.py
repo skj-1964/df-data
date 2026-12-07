@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
@@ -178,6 +178,212 @@ KURS_MAX_KANDIDATER = 4000           # stoerre spaend klippes til baandet
 # foerst efter saerskilt beslutning.
 SCAN_AAR = 2                         # indevaerende og forrige aarsfil
 SCAN_BLOKERER = False
+
+
+# Kurstest mod ECB (K5, 2026-12-07 — maalt i R1 og K5.1, se REPORT.md i
+# scratchpad/dfdata_reparation). Kilden regner DKK med ECB's referencekurs for
+# den seneste DANSKE BANKDAG paa eller foer kursdatoen: weekender og danske
+# banklukkedage har bankdagen foers kurs, ogsaa naar ECB har offentliggjort en
+# kurs den dag (skaertorsdag, Kr. himmelfart og fredagen efter, 2. pinsedag,
+# grundlovsdag, 24/12, 31/12). Store Bededag er IKKE med: 16/5-2025 har dagens
+# egen kurs i 48 af 48 raekker. Maalt paa alle aarsfiler: 0 afvigende kursdatoer
+# i mfrr_cap 2023-25, afrr 2024-25 og imbalance 2025; spot foelger foerst ECB
+# fra 2025-02-01 (ECB_FRA), aeldre spot beholder median-metoden.
+#
+# Brugen er asymmetrisk med vilje:
+#   * aendrede raekker: stemmer ALLE aendrede raekker i kursgruppen med ECB-
+#     kursen, er aendringen en godkendt kursrevision uanset gruppens alder.
+#     Ellers gaelder reglen ovenfor (een kurs, kun foreloebig gruppe) uaendret.
+#     ECB kan altsaa kun tilfoeje godkendelser, aldrig en FEJL.
+#   * uaendrede grupper (check_kursgrupper): en gruppe der ikke stemmer med
+#     ECB-kursen er en ADVARSEL, aldrig en FEJL — afvigelsen er kildens, en
+#     rettelse paa vej eller et hul i kalenderen, og ingen af dem boer holde
+#     ugens data tilbage.
+# Kan ECB-filen ikke hentes eller laeses, eller mangler kursdatoens kurs, bruges
+# de hidtidige regler, og taellelinjen siger det. Exit-koden afhaenger aldrig
+# af ECB.
+ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.zip"
+ECB_TIMEOUT_S = 20
+ECB_CACHE = Path.home() / ".cache" / "df-data" / "eurofxref-hist.csv"
+ECB_FRA = {"spot": date(2025, 2, 1)}
+SPOT_EUR_REL = Decimal("1e-7")       # aeldre spot-EUR baerer float32-stoej
+
+
+def _datoer(tekst: str) -> frozenset:
+    return frozenset(date.fromisoformat(x) for x in tekst.split())
+
+
+# Eksplicit liste, ikke en formel: den skal kunne laeses mod en kalender.
+# Skal forlaenges inden 2028 (kursdatoer efter KAL_TIL faar ingen ECB-test).
+# [M] = maalt i data (raekkerne passer kun med bankdagens kurs),
+# [=] = ECB har heller ingen kurs den dag, saa reglerne giver det samme,
+# [A] = antaget efter samme regel (fremtid, eller samme kurs som dagen foer).
+DK_BANKLUKKET = _datoer("""
+    2025-01-01 2025-04-17 2025-04-18 2025-04-21 2025-05-29 2025-05-30
+    2025-06-05 2025-06-09 2025-12-24 2025-12-25 2025-12-26 2025-12-31
+    2026-01-01 2026-04-02 2026-04-03 2026-04-06 2026-05-14 2026-05-15
+    2026-05-25 2026-06-05 2026-12-24 2026-12-25 2026-12-31
+    2027-01-01 2027-03-25 2027-03-26 2027-03-29 2027-05-06 2027-05-07
+    2027-05-17 2027-12-24 2027-12-31
+""")
+# 2025: 01-01[=] 04-17 skaertorsdag[A, maalt 2024 og 2026] 04-18[=] 04-21[=]
+#       05-29 Kr. himmelfart[M] 05-30 fredagen efter[M] 06-05 grundlovsdag[M]
+#       06-09 2. pinsedag[M] 12-24[M] 12-25[=] 12-26[=] 12-31[A, maalt 2024]
+# 2026: 01-01[=] 04-02[M] 04-03[=] 04-06[=] 05-14[M] 05-15[M] 05-25[M]
+#       06-05[M] 12-24[A] 12-25[=] 12-31[A]      (12-26 er en loerdag)
+# 2027: alle [A] eller [=]. Paaske 28/3: 03-25, 03-26, 03-29; Kr. himmelfart
+#       05-06 og fredagen 05-07 (paaske + 39 og + 40 dage, som 2025 og 2026);
+#       2. pinsedag 05-17; 12-24, 12-31. (06-05, 12-25 og 12-26 er weekend.)
+# ECB's egne lukkedage (TARGET): bruges kun til at afgoere hvilken dag kursen
+# for en kursdato boer staa under. 2025-26 er kontrolleret mod ECB's fil.
+ECB_LUKKET = _datoer("""
+    2025-01-01 2025-04-18 2025-04-21 2025-05-01 2025-12-25 2025-12-26
+    2026-01-01 2026-04-03 2026-04-06 2026-05-01 2026-12-25
+    2027-01-01 2027-03-26 2027-03-29
+""")
+KAL_FRA, KAL_TIL = date(2025, 1, 2), date(2027, 12, 31)
+
+# Kendte kildeafvigelser: raekker hvor KILDEN (Energinet/EDS) selv har en
+# foraeldet kurs, og hvor vi har valgt at spejle kilden (R1, 2026-12-07).
+# (mappe, zone, kursdato) -> kursen i data. Posten daekker kun raekker der har
+# praecis den kurs; faar de en tredje kurs, kommer advarslen tilbage, og retter
+# kilden dem, melder scanningen at posten kan fjernes.
+KENDTE_KILDEAFVIGELSER = {
+    ("spot", z, date.fromisoformat(d)): Decimal(k)
+    for z in ("DK1", "DK2")
+    for d, k in (("2026-01-06", "7.4695"),     # 4 raekker 5/1 23:00-23:45 UTC
+                 ("2026-11-20", "7.4742"),     # hele doegnet
+                 ("2026-11-21", "7.4742"),     # hele doegnet
+                 ("2026-11-22", "7.4742"),     # hele doegnet
+                 ("2026-11-23", "7.4742"))     # 4 raekker 22/11 23:00-23:45 UTC
+}
+
+
+class _Ecb:
+    """ECB's kurser for denne koersel. kurser=None: ingen ECB-test."""
+    kurser: dict | None = None
+    status = "ECB slaaet fra"
+    svigtet = False       # filen skulle have vaeret der, men kunne ikke bruges
+
+
+ECB = _Ecb()
+
+
+def _ecb_saet(kurser: dict | None, status: str, svigtet: bool = False) -> None:
+    ECB.kurser, ECB.status, ECB.svigtet = kurser, status, svigtet
+
+
+def _ecb_parse(tekst: str) -> dict:
+    """ECB's eurofxref-hist.csv -> {dato: Decimal(DKK)} fra KAL_FRA og frem."""
+    import csv
+    import io
+    ud = {}
+    for rk in csv.DictReader(io.StringIO(tekst)):
+        try:
+            dato = date.fromisoformat((rk.get("Date") or "").strip())
+            k = Decimal((rk.get("DKK") or "").strip())
+        except (ValueError, InvalidOperation):
+            continue
+        if dato < KAL_FRA - timedelta(days=10):
+            continue
+        if not k.is_finite() or not _i_baand(k):
+            raise ValueError(f"kurs {k} den {dato} uden for ERM II-baandet")
+        ud[dato] = k
+    if not ud:
+        raise ValueError("ingen DKK-kurser fra 2025 og frem")
+    return ud
+
+
+def _ecb_indlaes(fil: str | None = None, url: str = ECB_URL,
+                 cache: Path = ECB_CACHE) -> None:
+    """
+    Hent ECB's kurser een gang pr. koersel. Maa ALDRIG kaste: enhver fejl ender
+    som "ingen ECB-test" med aarsagen i ECB.status (og dermed i taellelinjen).
+    Med `fil` laeses kun den fil (regression, selftest); ellers hentes zip-filen,
+    og cachen bruges hvis det ikke lykkes — ECB reviderer ikke gamle kurser.
+    """
+    def kort(e: Exception) -> str:
+        return f"{type(e).__name__}: {str(e)[:80]}"
+
+    if fil is not None:
+        try:
+            k = _ecb_parse(Path(fil).read_text(encoding="utf-8"))
+            _ecb_saet(k, f"ECB-fil: {Path(fil).name}, seneste kurs {max(k)}")
+        except Exception as e:                      # noqa: BLE001 — se docstring
+            _ecb_saet(None, f"ECB-fil: KAN IKKE LAESES ({kort(e)}); "
+                            "hidtidige regler brugt", True)
+        return
+    try:
+        import io
+        import urllib.request
+        import zipfile
+        req = urllib.request.Request(url, headers={"User-Agent": "df-data-verify"})
+        with urllib.request.urlopen(req, timeout=ECB_TIMEOUT_S) as svar:
+            raa = svar.read()
+        with zipfile.ZipFile(io.BytesIO(raa)) as z:
+            tekst = z.read(z.namelist()[0]).decode("utf-8")
+        k = _ecb_parse(tekst)
+    except Exception as e:                          # noqa: BLE001
+        grund = kort(e)
+    else:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(cache.name + ".tmp")
+            tmp.write_text(tekst, encoding="utf-8")
+            tmp.replace(cache)
+        except OSError:
+            pass                                    # cachen er en bekvemmelighed
+        _ecb_saet(k, f"ECB-fil: hentet, seneste kurs {max(k)}")
+        return
+    try:
+        k = _ecb_parse(cache.read_text(encoding="utf-8"))
+        _ecb_saet(k, f"ECB-fil: IKKE HENTET ({grund}); cache med seneste kurs "
+                     f"{max(k)} brugt", True)
+    except Exception:                               # noqa: BLE001
+        _ecb_saet(None, f"ECB-fil: IKKE HENTET ({grund}) og ingen brugbar cache; "
+                        "hidtidige regler brugt", True)
+
+
+def _bankdag(d):
+    """Den dag ECB-kursen for kursdato d staar under; None uden for kalenderen."""
+    if not (KAL_FRA <= d <= KAL_TIL):
+        return None
+    while d.weekday() >= 5 or d in DK_BANKLUKKET or d in ECB_LUKKET:
+        d -= timedelta(days=1)
+        if d < KAL_FRA:
+            return None
+    return d
+
+
+def _ecb_kurs(d, folder: str):
+    """ECB-kursen for kursdato d, eller None (ingen fil, uden for kalender, ikke offentliggjort)."""
+    if ECB.kurser is None or d < ECB_FRA.get(folder, KAL_FRA):
+        return None
+    b = _bankdag(d)
+    return None if b is None else ECB.kurser.get(b)
+
+
+def _halv_enhed(v: Decimal, loft: str) -> Decimal:
+    """Halv enhed paa sidste skrevne ciffer, dog hoejst `loft` (afskaarne nuller)."""
+    return min(Decimal(5).scaleb(min(v.as_tuple().exponent, 0) - 1), Decimal(loft))
+
+
+def _stemmer(es: str, ds: str, k: Decimal, metode: str) -> bool:
+    """Stemmer DKK med EUR * k efter datasaettets afrunding? Strenge ind, eksakt regning."""
+    try:
+        e, d = Decimal(es), Decimal(ds)
+    except InvalidOperation:
+        return False
+    if not (e.is_finite() and d.is_finite()):
+        return False
+    if metode == "lig":
+        return d == e * k
+    if metode == "interval":
+        return abs(d - e * k) <= HALV_ENHED
+    # spot: baade EUR og DKK er afrundet i filen (EUR til 2 decimaler siden
+    # september 2026), saa testen er et interval og ikke en lighed.
+    he = max(_halv_enhed(e, "0.005"), abs(e) * SPOT_EUR_REL)
+    return abs(d - e * k) <= _halv_enhed(d, "0.005") + k * he
 
 
 _USAT = object()      # "endnu ikke beregnet", til forskel fra "findes ikke"
@@ -468,12 +674,15 @@ def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
     """
     fejl, dele = [], []
     aendr: dict = {}
-    for c, (m, x, y, e, d, _eur) in kurskol.items():
+    for c, (m, x, y, e, d, _eur, ys, es) in kurskol.items():
         tt = pd.to_datetime(pd.Series(x.index.get_level_values(0), index=x.index))
         kd = _kalenderdato(tt, folder)
-        for i in x.index:
+        ysl, esl = list(ys), list(es)
+        for p, i in enumerate(x.index):
             g = aendr.setdefault(_kursgruppe(kd[i]), {"kol": [], "t": set(),
-                                                      "kd": set(), "d": 0.0})
+                                                      "kd": set(), "d": 0.0,
+                                                      "par": []})
+            g["par"].append((kd[i], esl[p], ysl[p]))
             if c not in g["kol"]:
                 g["kol"].append(c)
             g["t"].add(tt[i])
@@ -488,6 +697,19 @@ def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
             hvor += f" (kursgruppe {G})"
         hvad = (f"{', '.join(g['kol'])} {len(g['t'])} raekker "
                 f"{min(g['t']):%Y-%m-%d %H:%M}..{max(g['t']):%Y-%m-%d %H:%M} UTC")
+        if ECB.kurser is not None:
+            ks = {v: _ecb_kurs(v, folder) for v in g["kd"]}
+            if any(v is None for v in ks.values()):
+                stat["ecb_mangler"] += 1
+            elif all(_stemmer(e_, d_, ks[v], metode) for v, e_, d_ in g["par"]):
+                # Alle aendrede vaerdier har nu ECB-kursen: godkendt uanset alder.
+                # Raekker i gruppen der IKKE blev aendret og stadig har en anden
+                # kurs, melder check_kursgrupper som advarsel.
+                stat["mod_ecb"] += 1
+                dkk_max = max(dkk_max, g["d"])
+                dele.append(f"{hvor}: {hvad}, stemmer med ECB-kursen "
+                            f"{_kurstekst(sorted(set(ks.values())))}, max |Δ| {g['d']:.3g}")
+                continue
         gn = sn[sn.grp == G]
         kn, info, emax = _kandidater(gn, metode)
         if kn is not None and not kn:
@@ -550,13 +772,40 @@ def _kurs_median(path: str, kurskol: dict, base, nyeste: list, foraeldet: bool,
     paa de aendrede raekker, nu uanset |Δ|, plus kravet om foreloebig kursdato.
     """
     fejl, dele = [], []
-    for c, (m, x, y, e, d, eur) in kurskol.items():
+    for c, (m, x, y, e, d, eur, ys, es) in kurskol.items():
         tt = pd.Series(x.index.get_level_values(0), index=x.index)
+        if ECB.kurser is not None:
+            # Danske doegn hvor alle aendrede raekker nu har ECB-kursen er godkendt;
+            # resten gaar videre til median-metoden som hidtil.
+            kdl = list(_kalenderdato(pd.to_datetime(tt), "spot"))
+            ysl, esl = list(ys), list(es)
+            delta = list((y - x).abs())
+            godk = [False] * len(kdl)
+            for dag in sorted(set(kdl)):
+                pos = [p for p, v in enumerate(kdl) if v == dag]
+                k = _ecb_kurs(dag, "spot")
+                if k is None:
+                    stat["ecb_mangler"] += 1
+                    continue
+                if all(_stemmer(esl[p], ysl[p], k, "median") for p in pos):
+                    for p in pos:
+                        godk[p] = True
+                    stat["testet"] += 1
+                    stat["mod_ecb"] += 1
+                    dmax = max(float(delta[p]) for p in pos)
+                    dkk_max = max(dkk_max, dmax)
+                    dele.append(f"kursdato {dag}: {c} {len(pos)} raekker, stemmer med "
+                                f"ECB-kursen {k:.4f}, max |Δ| {dmax:.3g}")
+            if all(godk):
+                continue
+            behold = [not v for v in godk]
+            x, y, eur, tt = x[behold], y[behold], eur[behold], tt[behold]
+            d = float((y - x).abs().max())
         ud: list = []
         rev, hvorfor = _kursrevision(x, y, eur, tt, ud)
         if rev is None:
             grund = f"max |Δ| {d:.4g}" + (f" > {DKK_TOL}" if d > DKK_TOL else "")
-            fejl.append(f"{path}: {c} aendret i {int(m.sum())} raekker, {grund}, "
+            fejl.append(f"{path}: {c} aendret i {len(x)} raekker, {grund}, "
                         f"ikke kursrevision: {hvorfor}")
             continue
         for dag, ko, kn, dmax, n in ud:
@@ -594,6 +843,7 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
     Returnerer (fejl, note) for en fil med fjernede linjer.
 
     DKK-aendringer med uaendret EUR skal bestaa kurstesten uanset stoerrelse:
+    enten har alle aendrede vaerdier ECB-kursen for kursdatoen (se ECB_URL), eller
     hele kursgruppen i den nye fil har EN kurs, og er kursen en anden end foer,
     skal gruppen vaere foreloebig. DKK_TOL gaelder kun aendringer der ikke
     skyldes kursen (EUR ogsaa aendret, intet EUR-par, eller uaendret kurs).
@@ -605,6 +855,8 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
     stat.setdefault("testet", 0)
     stat.setdefault("ikke_entydige", 0)
     stat.setdefault("kan_ikke_testes", 0)
+    stat.setdefault("mod_ecb", 0)
+    stat.setdefault("ecb_mangler", 0)
     folder = path.split("/")[0]
     start = _window_start(base, folder)
     old = _head_csv(repo, path)
@@ -654,7 +906,8 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
                 ikke_kurs = f"{e} ikke numerisk"
             else:
                 kurskol[c] = (m, x, y, e, d,
-                              pd.to_numeric(a.loc[m, e], errors="coerce"))
+                              pd.to_numeric(a.loc[m, e], errors="coerce"),
+                              b.loc[m, c], b.loc[m, e])
                 continue
             # Ikke en kursrevision: den absolutte graense gaelder som hidtil.
             if d <= DKK_TOL:
@@ -702,15 +955,20 @@ def check_no_deletions(repo: Path, r: Result) -> None:
     """
     out = subprocess.run(["git", "diff", "--numstat", "--"] + DATA_DIRS,
                          cwd=repo, capture_output=True, text=True).stdout
-    stat = {"testet": 0, "ikke_entydige": 0, "kan_ikke_testes": 0}
+    stat = {"testet": 0, "ikke_entydige": 0, "kan_ikke_testes": 0,
+            "mod_ecb": 0, "ecb_mangler": 0}
 
     def taelling() -> None:
         # Skrives ALTID, ogsaa naar tallene er 0: en kurstest der ikke kunne
-        # bestemme kursen maa ikke kunne bestaa uden at sige det.
+        # bestemme kursen maa ikke kunne bestaa uden at sige det. Det samme
+        # gaelder ECB: kunne filen ikke bruges, staar det her, hver gang.
         tekst = (f"kurstest: {stat['testet']} grupper testet, "
+                 f"{stat['mod_ecb']} godkendt mod ECB, "
+                 f"{stat['ecb_mangler']} uden ECB-kurs, "
                  f"{stat['ikke_entydige']} ikke entydige, "
-                 f"{stat['kan_ikke_testes']} kan ikke testes")
-        (r.note if stat["ikke_entydige"] or stat["kan_ikke_testes"] else r.ok)(tekst)
+                 f"{stat['kan_ikke_testes']} kan ikke testes; {ECB.status}")
+        (r.note if stat["ikke_entydige"] or stat["kan_ikke_testes"] or ECB.svigtet
+         else r.ok)(tekst)
 
     if not out.strip():
         r.note("ingen aendringer i datafilerne")
@@ -950,6 +1208,62 @@ def check_aargraenser(repo: Path, r: Result) -> None:
                 else:
                     r.ok(f"{folder}/{key} {y0}->{y1}: aarsgraensen haenger sammen")
 
+def _scan_ecb(navn: str, folder: str, zone: str, metode: str, hvor: str,
+              g: pd.DataFrame, foreloebig: bool, segmenter, tal: dict,
+              meld, r: Result) -> bool:
+    """
+    ECB-delen af helfilsscanningen for EN kursgruppe (spot: eet dansk doegn).
+    Returnerer True naar gruppen er afgjort her, False naar den hidtidige
+    scanning (een kurs i gruppen) skal afgoere den:
+      * ingen ECB-kurs for en af gruppens kursdatoer (taelles i ecb_mangler)
+      * ingen raekke at teste kursen paa (EUR = 0 overalt)
+      * gruppen er blandt filens nyeste og stemmer ikke endnu: kilden regner
+        doegnet om, naar bankdagens kurs er kommet, og indtil da er forrige
+        bankdags kurs lovlig, saa laenge gruppen har EN kurs
+    """
+    if ECB.kurser is None:
+        return False
+    ks = {v: _ecb_kurs(v, folder) for v in set(g.kd)}
+    if any(v is None for v in ks.values()):
+        tal["ecb_mangler"] += 1
+        return False
+    try:
+        if not any(Decimal(e) != 0 for e in g.E):
+            return False
+    except InvalidOperation:
+        return False
+    daarlige = [(kd, e, d) for kd, e, d in zip(g.kd, g.E, g.D)
+                if not _stemmer(e, d, ks[kd], metode)]
+    poster = sorted(k for k in KENDTE_KILDEAFVIGELSER
+                    if k[0] == folder and k[1] == zone and k[2] in ks)
+    if not daarlige:
+        tal["mod_ecb"] += 1
+        for k in poster:
+            r.note(f"{navn}: kursdato {k[2]}: stemmer nu med ECB-kursen "
+                   f"{ks[k[2]]:.4f}; posten i KENDTE_KILDEAFVIGELSER kan fjernes")
+        return True
+    if foreloebig:
+        return False
+    tal["mod_ecb"] += 1
+    rest = [(kd, e, d) for kd, e, d in daarlige
+            if not ((folder, zone, kd) in KENDTE_KILDEAFVIGELSER
+                    and _stemmer(e, d, KENDTE_KILDEAFVIGELSER[(folder, zone, kd)], metode))]
+    if not rest:
+        tal["kendte"] += 1
+        return True
+    tal["afviger_ecb"] += 1
+    kendt = ""
+    if poster:
+        kendt = (" [paa listen over kendte kildeafvigelser, men med en anden kurs "
+                 "end den noterede "
+                 + "/".join(sorted({f"{KENDTE_KILDEAFVIGELSER[k]:.4f}" for k in poster}))
+                 + "]")
+    meld(f"{navn}: {hvor}: {len(rest)} af {len(g)} vaerdier stemmer ikke med "
+         f"ECB-kursen {_kurstekst(sorted(set(ks.values())))}: "
+         f"{segmenter().split(' — ', 1)[-1]}{kendt}")
+    return True
+
+
 def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
     """
     Helfilsscanning: enhver kursgruppe skal have EN kurs. Blokerer ikke.
@@ -962,11 +1276,17 @@ def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
 
     Spot scannes med median-metoden pr. dansk doegn (ikke eksakt). Ældre aarsfiler
     end SCAN_AAR laeses ikke, medmindre alle_aar er sat.
+
+    Med ECB's kurser (se ECB_URL) testes hver gruppe foerst mod ECB-kursen for
+    kursdatoen (_scan_ecb). Det fanger ogsaa en HEL gruppe med forkert kurs, som
+    "een kurs i gruppen" ikke kan se. Kendte kildeafvigelser meldes ikke.
     """
     import re
     meld = r.fail if SCAN_BLOKERER else r.advarsel
-    tal = {"testet": 0, "flere_kurser": 0, "ikke_entydige": 0}
+    tal = {"testet": 0, "flere_kurser": 0, "ikke_entydige": 0,
+           "mod_ecb": 0, "afviger_ecb": 0, "kendte": 0, "ecb_mangler": 0}
     pr_fil: dict[str, int] = {}
+    efter_kalender = None
     for folder in sorted(KURSMETODE):
         d = repo / folder
         if not d.exists():
@@ -986,12 +1306,21 @@ def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
                 s = _stak(x, folder)
                 if s.empty:
                     continue
-                foer = tal["flere_kurser"]
+                foer = tal["flere_kurser"] + tal["afviger_ecb"]
+                zone = f.stem.rsplit("_", 1)[0]
+                nyeste_g = set(sorted(set(s.grp))[-NYESTE_GRUPPER:])
+                if max(s.kd) > KAL_TIL:
+                    efter_kalender = max(s.kd)
                 if metode == "median":
                     s = s.assign(Ef=pd.to_numeric(s.E, errors="coerce"),
                                  Df=pd.to_numeric(s.D, errors="coerce")).dropna(subset=["Ef", "Df"])
                     for dag, g in s.groupby("kd"):
                         tal["testet"] += 1
+                        if _scan_ecb(navn, folder, zone, metode, f"kursdato {dag}", g,
+                                     _kursgruppe(dag) in nyeste_g,
+                                     lambda g=g: _segmenter_median(g.t, g.Ef, g.Df),
+                                     tal, meld, r):
+                            continue
                         stor = g.Ef.abs() >= KURS_MIN_EUR
                         if not stor.any():
                             tal["ikke_entydige"] += 1
@@ -1010,6 +1339,9 @@ def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
                         tal["testet"] += 1
                         sidste = max(g.kd)
                         hvor = f"kursdato {G}" + (f"..{sidste}" if sidste != G else "")
+                        if _scan_ecb(navn, folder, zone, metode, hvor, g, G in nyeste_g,
+                                     lambda g=g: _segmenter(g, metode), tal, meld, r):
+                            continue
                         kn, info, emax = _kandidater(g, metode)
                         if kn is None:
                             tal["ikke_entydige"] += 1
@@ -1026,10 +1358,19 @@ def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
                             tal["ikke_entydige"] += 1
                             meld(f"{navn}: {hvor}: kurs ikke entydig: kandidater "
                                  f"{_kurstekst(kn)}, max |EUR| {emax:.2f}")
-                pr_fil[navn] = tal["flere_kurser"] - foer
+                pr_fil[navn] = tal["flere_kurser"] + tal["afviger_ecb"] - foer
+    if efter_kalender is not None and ECB.kurser is not None:
+        meld(f"kursdato {efter_kalender} ligger efter kalenderen over banklukkedage "
+             f"(slutter {KAL_TIL}): forlaeng DK_BANKLUKKET og ECB_LUKKET, ellers "
+             f"testes nye kursdatoer ikke mod ECB")
     tekst = (f"kursgrupper (hele filer): {tal['testet']} testet, "
-             f"{tal['flere_kurser']} uden faelles kurs, {tal['ikke_entydige']} ikke entydige")
-    (r.note if tal["flere_kurser"] or tal["ikke_entydige"] else r.ok)(tekst)
+             f"{tal['mod_ecb']} mod ECB ({tal['afviger_ecb']} afviger, "
+             f"{tal['kendte']} kendte kildeafvigelser), "
+             f"{tal['ecb_mangler']} uden ECB-kurs, "
+             f"{tal['flere_kurser']} uden faelles kurs, "
+             f"{tal['ikke_entydige']} ikke entydige; {ECB.status}")
+    (r.note if tal["flere_kurser"] or tal["ikke_entydige"] or tal["afviger_ecb"]
+     or ECB.svigtet else r.ok)(tekst)
     tal["pr_fil"] = pr_fil
     return tal
 
@@ -1069,6 +1410,10 @@ def selftest(repo: Path) -> int:
     import tempfile
     print("=== selftest: hver kontrol skal kunne fejle ===")
     alle_ok = True
+    # De hidtidige tilfaelde proever de hidtidige regler og koerer uden ECB.
+    # ECB-testen har sine egne tilfaelde sidst (_selftest_deletions), med en
+    # kurstabel udledt af data, saa selftesten aldrig gaar paa nettet.
+    _ecb_saet(None, "ECB slaaet fra (selftest)")
 
     def _kopi(base: Path) -> Path:
         tmp = Path(tempfile.mkdtemp()) / "repo"
@@ -1482,7 +1827,265 @@ def _selftest_deletions(repo: Path) -> bool:
     if not godt:
         for x in sorted(nye):
             print(f"      {x}")
-    return ok and godt
+    ok &= godt
+
+    # ===================== K5: kurstest mod ECB ============================
+    def meld(navn: str, godt: bool, detaljer=()) -> bool:
+        print(f"  {'ECB':24s} {navn}: {'godt' if godt else 'FORKERT'}")
+        if not godt:
+            for x in detaljer:
+                print(f"      {x}")
+        return godt
+
+    # Kalenderen: ren funktion, proeves direkte.
+    D_ = date.fromisoformat
+    kal = [("2026-05-13", "2026-05-13"),   # almindelig onsdag
+           ("2026-05-14", "2026-05-13"),   # Kr. himmelfart
+           ("2026-05-15", "2026-05-13"),   # fredagen efter
+           ("2026-05-17", "2026-05-13"),   # soendag efter: stadig onsdagens kurs
+           ("2027-05-06", "2027-05-05"), ("2027-05-07", "2027-05-05"),
+           ("2025-05-16", "2025-05-16"),   # Store Bededag er en bankdag
+           ("2026-05-01", "2026-04-30"),   # ECB lukket, dansk bankdag
+           ("2026-12-24", "2026-12-23"), ("2026-12-27", "2026-12-23"),
+           ("2026-12-31", "2026-12-30"), ("2027-01-03", "2026-12-30"),
+           ("2026-06-05", "2026-06-04"), ("2026-04-06", "2026-04-01")]
+    forkert = [f"_bankdag({a}) = {_bankdag(D_(a))}, forventet {b}" for a, b in kal
+               if _bankdag(D_(a)) != D_(b)]
+    forkert += [f"_bankdag({a}) = {_bankdag(D_(a))}, forventet None"
+                for a in ("2024-12-31", "2025-01-01", "2028-01-03") if _bankdag(D_(a)) is not None]
+    ok &= meld("kalender: banklukkedage, weekend, ECB-lukkedag og kalenderens graenser",
+               not forkert, forkert)
+
+    # Kurstabel udledt af data: bankdagens kurs = den ene kurs mfrr_cap har den dag.
+    cap = grund["mfrr_cap"]
+    cap_kd = _kalenderdato(tid(cap, "mfrr_cap"), "mfrr_cap")
+    syn: dict = {}
+    for dato in sorted(set(cap_kd)):
+        if _bankdag(dato) != dato:
+            continue
+        kn, _, _ = _kandidater(_stak(cap[cap_kd == dato], "mfrr_cap"), "lig")
+        if kn and len(kn) == 1:
+            syn[dato] = kn[0]
+    for dato in (man, soen, w):
+        assert _bankdag(dato) in syn, f"selftest: ingen entydig kurs i mfrr_cap for {_bankdag(dato)}"
+    K_man, K_soen = syn[_bankdag(man)], syn[_bankdag(soen)]
+    GAL, GAL2 = Decimal("0.0004"), Decimal("0.0020")
+
+    def ecb_til():
+        _ecb_saet(dict(syn), "ECB-fil: selftest")
+
+    def ecb_fra():
+        _ecb_saet(None, "ECB slaaet fra (selftest)")
+
+    def koer(fn, foer=None, front=None) -> Result:
+        """Som loekken ovenfor: grundlag (+foer) committes, fn aendrer, kontrollen koeres."""
+        base = Path(tempfile.mkdtemp())
+        try:
+            d = {k: x.copy() for k, x in grund.items()}
+            klip(d, front or {})
+            if foer:
+                foer(d)
+            for k, x in d.items():
+                (base / MAPPER[k]).parent.mkdir(parents=True, exist_ok=True)
+                x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
+            subprocess.run(g + ["init", "-q"], cwd=base, check=True)
+            subprocess.run(g + ["add", "."], cwd=base, check=True)
+            subprocess.run(g + ["commit", "-q", "-m", "base"], cwd=base, check=True)
+            fn(d)
+            for k, x in d.items():
+                x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
+            r = Result()
+            with contextlib.redirect_stdout(_io.StringIO()):
+                check_no_deletions(base, r)
+            return r
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def spot_dag(d, dato, k):
+        """Hele det danske doegn i spot regnet om med kursen k (6 decimaler)."""
+        sp, n = d["spot"], 0
+        for i in sp.index[maske(d, "spot", dato=dato) & (sp.spot_price_eur != "")]:
+            v = fmt(Decimal(sp.at[i, "spot_price_eur"]) * k, 6)
+            n += v != sp.at[i, "spot_price_dkk"]
+            sp.at[i, "spot_price_dkk"] = v
+        assert n, "selftest: spot-omregningen aendrede ingen raekker"
+
+    # En foraeldet kurs i en ENDELIG kursgruppe, som kilden retter sent.
+    def cap_gammel(d):
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=man), K_man - GAL)
+
+    def cap_rettet(d):
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=man), K_man)
+
+    def imb_gammel(d):
+        assert saet_kurs(d, "imbalance", maske(d, "imbalance", dato=soen), K_soen - GAL)
+
+    def imb_delvis_rettet(d):
+        # formen fra 2026-11-30: kun en del af soendagen faar den rigtige kurs
+        sent = tid(d["imbalance"], "imbalance").dt.hour >= 12
+        assert saet_kurs(d, "imbalance", maske(d, "imbalance", dato=soen) & sent, K_soen)
+
+    def spot_gammel(d):
+        spot_dag(d, man, K_man - GAL2)
+
+    def spot_rettet(d):
+        spot_dag(d, man, K_man)
+
+    def cap_forkert_rettet(d):
+        # rettet, men ikke til ECB-kursen
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=man), K_man + GAL)
+
+    def spot_forkert_rettet(d):
+        spot_dag(d, man, K_man + GAL2)
+
+    def dom(r: Result, roed: bool, tekst: str | None) -> tuple[bool, list]:
+        linjer = r.fails if roed else r.notes
+        godt = bool(r.fails) == roed and (tekst is None or any(tekst in x for x in linjer))
+        return godt, [f"FEJL: {x}" for x in r.fails] + [f"note: {x}" for x in r.notes]
+
+    # (navn, klargoering, aendring, med ECB: roed + tekst, uden ECB: roed + tekst)
+    sene = [
+        ("sen rigtig rettelse af endelig kursdato (mfrr_cap)", cap_gammel, cap_rettet,
+         (False, "stemmer med ECB-kursen"), (True, "endelig")),
+        ("sen rigtig rettelse af en del af en endelig kursgruppe (imbalance, formen fra 30/11)",
+         imb_gammel, imb_delvis_rettet, (False, "stemmer med ECB-kursen"), (True, "2 kurser")),
+        ("sen rigtig rettelse af endeligt doegn (spot)", spot_gammel, spot_rettet,
+         (False, "stemmer med ECB-kursen"), (True, "endelig")),
+        # (a) hverken ECB eller den hidtidige regel: stadig FEJL, ogsaa med ECB
+        ("(a) rettelse af endelig kursdato til en kurs der IKKE er ECB's (mfrr_cap)",
+         cap_gammel, cap_forkert_rettet, (True, "endelig"), (True, "endelig")),
+        ("(a) rettelse af endeligt doegn til en kurs der IKKE er ECB's (spot)",
+         spot_gammel, spot_forkert_rettet, (True, "endelig"), (True, "endelig")),
+        ("(a) to nye kurser i samme kursgruppe (imbalance)", None, imb_to_nye,
+         (True, "2 kurser"), (True, "2 kurser")),
+        ("(a) EUR aendret (imbalance)", None, imb_eur_aendret,
+         (True, "ImbalancePriceEUR"), (True, "ImbalancePriceEUR")),
+        # foreloebig gruppe med en kurs der ikke er ECB's: hidtidig regel, groen
+        ("revision af foreloebig kursdato til ikke-ECB-kurs: hidtidig regel gaelder (mfrr_cap)",
+         None, rev_mfrr_cap, (False, "kurs "), (False, "kurs ")),
+    ]
+    uden_ecb: dict = {}
+    for navn, foer, fn, med, uden in sene:
+        ecb_til()
+        r1 = koer(fn, foer)
+        ecb_fra()
+        r2 = koer(fn, foer)
+        uden_ecb[navn] = set(r2.fails)
+        g1, d1 = dom(r1, *med)
+        g2, d2 = dom(r2, *uden)
+        ok &= meld(f"{navn}: med ECB {'ROED' if r1.fails else 'GROEN'}, "
+                   f"uden {'ROED' if r2.fails else 'GROEN'}", g1 and g2,
+                   ["med ECB:"] + d1 + ["uden ECB:"] + d2)
+
+    # (b) ECB-filen kan ikke hentes eller er korrupt: hidtidige regler, det staar
+    # i taellelinjen, og fejlene (og dermed exit-koden) er de samme som uden ECB.
+    tmpd = Path(tempfile.mkdtemp())
+    try:
+        korrupt = tmpd / "korrupt.csv"
+        korrupt.write_text("Date,USD,DKK\n<html>ikke en kursfil</html>\n")
+        uden_baand = tmpd / "baand.csv"
+        uden_baand.write_text(f"Date,USD,DKK\n{man},1.1,74.746\n")
+        god_cache = tmpd / "cache.csv"
+        god_cache.write_text("Date,USD,DKK\n" + "".join(f"{k},1.1,{v}\n" for k, v in syn.items()))
+        doed_url = (tmpd / "findes-ikke.zip").as_uri()
+        svigt = [
+            ("(b) ECB-filen er korrupt", lambda: _ecb_indlaes(str(korrupt)), "KAN IKKE LAESES"),
+            ("(b) ECB-filen har en kurs uden for ERM II-baandet",
+             lambda: _ecb_indlaes(str(uden_baand)), "KAN IKKE LAESES"),
+            ("(b) ECB-filen findes ikke", lambda: _ecb_indlaes(str(tmpd / "mangler.csv")),
+             "KAN IKKE LAESES"),
+            ("(b) ECB kan ikke hentes, og der er ingen cache",
+             lambda: _ecb_indlaes(None, url=doed_url, cache=tmpd / "ingen" / "cache.csv"),
+             "IKKE HENTET"),
+        ]
+        for navn, indlaes, tekst in svigt:
+            indlaes()
+            tilstand = ECB.kurser is None and ECB.svigtet and tekst in ECB.status
+            detaljer = [f"ECB.status = {ECB.status!r}"]
+            ens = True
+            for navn2, foer, fn, _med, uden in (sene[0], sene[3], sene[7]):
+                r = koer(fn, foer)
+                i_linje = any("kurstest:" in x and tekst in x for x in r.notes)
+                samme = set(r.fails) == uden_ecb[navn2]
+                ens &= i_linje and samme
+                if not (i_linje and samme):
+                    detaljer += [f"{navn2}: taellelinje med aarsag={i_linje}, samme fejl som uden ECB={samme}"]
+                    detaljer += [f"   FEJL: {x}" for x in r.fails] + [f"   note: {x}" for x in r.notes]
+            ok &= meld(f"{navn}: hidtidige regler, aarsag i taellelinjen, samme fejl som uden ECB",
+                       tilstand and ens, detaljer)
+        # ... men er der en cache, bruges den, og det staar ogsaa i taellelinjen
+        _ecb_indlaes(None, url=doed_url, cache=god_cache)
+        r = koer(cap_rettet, cap_gammel)
+        godt = (ECB.kurser is not None and ECB.svigtet and not r.fails
+                and any("kurstest:" in x and "cache" in x for x in r.notes))
+        ok &= meld("(b) ECB kan ikke hentes, men cachen findes: cachen bruges og naevnes",
+                   godt, [f"ECB.status = {ECB.status!r}"] + [f"FEJL: {x}" for x in r.fails] + r.notes)
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+    # Helfilsscanningen mod ECB.
+    def scan_ecb(aendringer, ecb: bool = True) -> tuple[set[str], set[str], int]:
+        """Nye advarsler (mod grundlaget), alle noter og antal fejl efter `aendringer`."""
+        base = Path(tempfile.mkdtemp())
+        try:
+            d = {k: x.copy() for k, x in grund.items()}
+            klip(d, {})
+
+            def et() -> Result:
+                for k, x in d.items():
+                    (base / MAPPER[k]).parent.mkdir(parents=True, exist_ok=True)
+                    x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
+                r = Result()
+                with contextlib.redirect_stdout(_io.StringIO()):
+                    check_kursgrupper(base, r)
+                return r
+
+            (ecb_til if ecb else ecb_fra)()
+            r0 = et()
+            for fn in aendringer:
+                fn(d)
+            r1 = et()
+            return set(r1.advarsler) - set(r0.advarsler), set(r1.notes), len(r1.fails)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def afrr_hel_gruppe(d):
+        # HELE kursdatoen med een, forkert kurs: usynlig for "een kurs i gruppen"
+        assert saet_kurs(d, "afrr", maske(d, "afrr", dato=man), K_man - GAL)
+
+    def afrr_nyeste(d):
+        assert saet_kurs(d, "afrr", maske(d, "afrr", dato=w), syn[_bankdag(w)] - GAL)
+
+    a1, _, f1 = scan_ecb([afrr_hel_gruppe])
+    a2, _, _ = scan_ecb([afrr_hel_gruppe], ecb=False)
+    ok &= meld("hel kursdato med forkert kurs (afrr): advarsel med ECB, usynlig uden, ingen fejl",
+               len(a1) == 1 and all(x.startswith("afrr/") and "ECB-kursen" in x for x in a1)
+               and not a2 and f1 == 0, sorted(a1) + ["uden ECB:"] + sorted(a2))
+    a1, _, _ = scan_ecb([afrr_nyeste])
+    ok &= meld("nyeste kursgruppe med forrige kurs (afrr): foreloebig, ingen advarsel",
+               not a1, sorted(a1))
+
+    # (c) listen over kendte kildeafvigelser
+    noegle = ("spot", "DK1", man)
+    assert noegle not in KENDTE_KILDEAFVIGELSER, "selftest: testdatoen staar allerede paa listen"
+    KENDTE_KILDEAFVIGELSER[noegle] = K_man - GAL2
+    try:
+        a_post, _, _ = scan_ecb([lambda d: spot_dag(d, man, K_man - GAL2)])
+        a_anden, _, f_anden = scan_ecb([lambda d: spot_dag(d, man, K_man - 2 * GAL2)])
+        _, n_rettet, _ = scan_ecb([lambda d: spot_dag(d, man, K_man)])
+    finally:
+        del KENDTE_KILDEAFVIGELSER[noegle]
+    a_uden, _, _ = scan_ecb([lambda d: spot_dag(d, man, K_man - GAL2)])
+    ok &= meld("(c) post paa listen med den noterede kurs: ingen advarsel", not a_post, sorted(a_post))
+    ok &= meld("(c) post paa listen, men med en ANDEN kurs end den noterede: advarsel, ingen fejl",
+               len(a_anden) == 1 and f_anden == 0
+               and all("anden kurs end den noterede" in x for x in a_anden), sorted(a_anden))
+    ok &= meld("(c) post paa listen, men kilden har rettet: note om at posten kan fjernes",
+               any("kan fjernes" in x for x in n_rettet), sorted(n_rettet))
+    ok &= meld("(c) samme raekker uden post paa listen: advarsel",
+               len(a_uden) == 1 and all(x.startswith("spot/") for x in a_uden), sorted(a_uden))
+    ecb_fra()
+    return ok
 
 
 def main() -> int:
@@ -1492,11 +2095,21 @@ def main() -> int:
     ap.add_argument("--rebuild", action="store_true",
                     help="Bevidst genhentning: slettede linjer er forventede "
                          "og kontrolleres ikke. De oevrige kontroller koerer.")
+    ap.add_argument("--ecb-fil", metavar="STI",
+                    help="Laes ECB's eurofxref-hist.csv fra denne fil i stedet for "
+                         "at hente den (regression, selftest, ingen netadgang).")
+    ap.add_argument("--uden-ecb", action="store_true",
+                    help="Slaa kurstesten mod ECB fra: kun de hidtidige regler.")
     a = ap.parse_args()
     repo = Path(a.repo).resolve()
 
     if a.selftest:
         return selftest(repo)
+
+    if a.uden_ecb:
+        _ecb_saet(None, "ECB slaaet fra (--uden-ecb)")
+    else:
+        _ecb_indlaes(a.ecb_fil)
 
     print(f"=== verify_update: {repo} ===")
     r = Result()
