@@ -497,7 +497,7 @@ def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
         if kn is None:
             # Intet at teste kursen paa. DKK skal vaere 0 naar EUR er 0, saa en
             # aegte aendring kan ikke lande her; graensen gaelder for en sikkerheds skyld.
-            stat["ikke_entydige"] += 1
+            stat["kan_ikke_testes"] += 1
             if g["d"] > DKK_TOL:
                 fejl.append(f"{path}: {hvor}: max |Δ| {g['d']:.4g} > {DKK_TOL}, {info}")
             else:
@@ -563,7 +563,7 @@ def _kurs_median(path: str, kurskol: dict, base, nyeste: list, foraeldet: bool,
             stat["testet"] += 1
             hvor = f"kursdato {dag}"
             if ko is None:
-                stat["ikke_entydige"] += 1
+                stat["kan_ikke_testes"] += 1
                 dkk_max = max(dkk_max, dmax)
                 dele.append(f"{hvor}: {c} {n} raekker, ingen raekker med |EUR| >= "
                             f"{KURS_MIN_EUR}; kurs kan ikke testes")
@@ -597,12 +597,14 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
     hele kursgruppen i den nye fil har EN kurs, og er kursen en anden end foer,
     skal gruppen vaere foreloebig. DKK_TOL gaelder kun aendringer der ikke
     skyldes kursen (EUR ogsaa aendret, intet EUR-par, eller uaendret kurs).
-    `stat` taeller testede og ikke-entydige grupper.
+    `stat` taeller testede grupper, ikke-entydige (flere kurser passer) og dem
+    der ikke kan testes (ingen raekke at bestemme kursen paa), hver for sig.
     """
     if stat is None:
         stat = {}
     stat.setdefault("testet", 0)
     stat.setdefault("ikke_entydige", 0)
+    stat.setdefault("kan_ikke_testes", 0)
     folder = path.split("/")[0]
     start = _window_start(base, folder)
     old = _head_csv(repo, path)
@@ -700,14 +702,15 @@ def check_no_deletions(repo: Path, r: Result) -> None:
     """
     out = subprocess.run(["git", "diff", "--numstat", "--"] + DATA_DIRS,
                          cwd=repo, capture_output=True, text=True).stdout
-    stat = {"testet": 0, "ikke_entydige": 0}
+    stat = {"testet": 0, "ikke_entydige": 0, "kan_ikke_testes": 0}
 
     def taelling() -> None:
         # Skrives ALTID, ogsaa naar tallene er 0: en kurstest der ikke kunne
         # bestemme kursen maa ikke kunne bestaa uden at sige det.
         tekst = (f"kurstest: {stat['testet']} grupper testet, "
-                 f"{stat['ikke_entydige']} ikke entydige")
-        (r.note if stat["ikke_entydige"] else r.ok)(tekst)
+                 f"{stat['ikke_entydige']} ikke entydige, "
+                 f"{stat['kan_ikke_testes']} kan ikke testes")
+        (r.note if stat["ikke_entydige"] or stat["kan_ikke_testes"] else r.ok)(tekst)
 
     if not out.strip():
         r.note("ingen aendringer i datafilerne")
