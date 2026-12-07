@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 import pandas as pd
@@ -29,6 +31,7 @@ class Result:
     def __init__(self) -> None:
         self.fails: list[str] = []
         self.notes: list[str] = []
+        self.advarsler: list[str] = []
 
     def fail(self, msg: str) -> None:
         self.fails.append(msg)
@@ -40,6 +43,11 @@ class Result:
     def note(self, msg: str) -> None:
         self.notes.append(msg)
         print(f"  note   {msg}")
+
+    def advarsel(self, msg: str) -> None:
+        """Skal ses af et menneske, men stopper ikke en commit (exit-koden roeres ikke)."""
+        self.advarsler.append(msg)
+        print(f"  advarsel {msg}")
 
 
 def tcol_for(folder: str) -> str:
@@ -127,6 +135,51 @@ KURS_BAAND = (7.2925, 7.6282)  # ERM II: 7,46038 +/- 2,25 %
 KURS_MIN_EUR = 1.0           # kurs fittes kun paa raekker med |EUR| >= 1
 
 
+# Kurskontrol pr. kursdato (2026-12-07, maalt i K0/K0b — se REPORT.md i
+# scratchpad/dfdata_kurskontrol). Kilden (Energinet/EDS; sysapp gemmer feltet
+# uaendret) regner DKK = EUR * kurs med en kurs paa 4 decimaler:
+#   imbalance  kursen foelger UTC-doegnet, DKK har 2 decimaler, og en praecis
+#              halv oere rundes begge veje (613 op, 443 ned af 1.056). Testen er
+#              derfor |DKK - EUR*kurs| <= 0,005, lukket, i eksakt decimalregning.
+#   mfrr_cap,  kursen foelger det danske doegn, DKK har 6 decimaler:
+#   afrr       DKK == EUR*kurs, eksakt.
+#   spot       dansk doegn, men IKKE eksakt siden september 2026 (afvigelse op
+#              til 2,2e-4, aarsag ukendt). Beholder median-metoden nedenfor.
+# Loerdag og soendag har fredagens kurs (0 afvigelser i 2026), saa fredag-soendag
+# er EN kursgruppe. Ingen median og ingen margen i de eksakte tests.
+#
+# Den 30. november 2026 fik soendag 22/11 mandagens kurs paa en del af raekkerne
+# (EUR uaendret, een gammel og een ny kurs), og det blev godkendt i haanden. Det
+# var forkert: kursdatoen var endelig. Derfor to regler ud over selve kursen:
+#   * hele kursgruppen i den NYE fil skal have een kurs, ikke kun de aendrede
+#     raekker — og |Δ| er ligegyldig (mfrr_cap gled igennem med |Δ| 0,005)
+#   * en kursrevision maa kun ramme en FORELOEBIG kursgruppe (78 af 78 legitime
+#     revisioner i historikken; de 4 forkerte ramte en endelig)
+# FORELOEBIG = gruppen ligger paa eller efter datafronten L minus 1 doegn, og er
+# blandt de to nyeste kursgrupper i filen paa HEAD. L er _frontier (nyeste doegn
+# i spot og dmi, UTC-dato) og sammenlignes som ren dato med kursgruppen, uanset
+# om gruppen er et UTC-doegn (imbalance) eller et dansk doegn (de oevrige).
+# Er L mere end FRONT_SLACK_DOEGN aeldre end filens egen front, er spot eller dmi
+# gaaet i staa, og "foreloebig" ville brede sig bagud: saa er svaret FEJL.
+KURSMETODE = {"imbalance": "interval", "mfrr_cap": "lig", "afrr": "lig",
+              "spot": "median"}
+KURSDATO_UTC = {"imbalance"}         # resten: dato i Europe/Copenhagen
+HALV_ENHED = Decimal("0.005")        # halv oere; kun metoden "interval"
+KURS_TRIN = Decimal("0.0001")
+FORELOEBIG_DOEGN = 1
+NYESTE_GRUPPER = 2
+FRONT_SLACK_DOEGN = 1
+KURS_MAX_KANDIDATER = 4000           # stoerre spaend klippes til baandet
+
+# Helfilsscanningen (check_kursgrupper) lister kursgrupper med mere end een kurs.
+# De opstaar ogsaa naar en revision ALDRIG kommer (en foreloebig raekke der ikke
+# blev regnet om), og dem kan kontrollen af aendrede raekker ikke se. Scanningen
+# er en advarsel indtil de kendte tilfaelde er repareret; SCAN_BLOKERER saettes
+# foerst efter saerskilt beslutning.
+SCAN_AAR = 2                         # indevaerende og forrige aarsfil
+SCAN_BLOKERER = False
+
+
 _USAT = object()      # "endnu ikke beregnet", til forskel fra "findes ikke"
 
 
@@ -187,10 +240,14 @@ def _eur_col(c: str, cols) -> str | None:
 
 
 def _kursrevision(x: pd.Series, y: pd.Series, eur: pd.Series,
-                  t: pd.Series) -> tuple[str | None, str]:
+                  t: pd.Series, ud: list | None = None) -> tuple[str | None, str]:
     """
     Forklarer (x -> y) sig som EN kursrevision pr. dansk doegn?
     Returnerer (beskrivelse, "") hvis ja, ellers (None, grund).
+
+    Median-metoden: bruges kun for datasaet uden eksakt kurs (spot). `ud` faar
+    en raekke pr. dansk doegn: (dato, gammel kurs, ny kurs, max |Δ|, antal);
+    kurserne er None naar doegnet ikke har raekker at fitte paa.
     """
     dag = (pd.to_datetime(t).dt.tz_localize("UTC")
            .dt.tz_convert("Europe/Copenhagen").dt.date)
@@ -200,6 +257,8 @@ def _kursrevision(x: pd.Series, y: pd.Series, eur: pd.Series,
         stor = e.abs() >= KURS_MIN_EUR
         if not stor.any():
             if (yn - xo).abs().max() <= DKK_TOL:
+                if ud is not None:
+                    ud.append((d, None, None, float((yn - xo).abs().max()), len(idx)))
                 continue
             return None, f"{d}: ingen raekker med |EUR| >= {KURS_MIN_EUR} at fitte kursen paa"
         ko = float((xo[stor] / e[stor]).median())
@@ -213,11 +272,337 @@ def _kursrevision(x: pd.Series, y: pd.Series, eur: pd.Series,
         if abs(kn / ko - 1) > KURS_REL_TOL:
             return None, f"{d}: kursspring {ko:.4f} -> {kn:.4f} > {KURS_REL_TOL:.1%}"
         dele.append(f"{d} {ko:.4f}->{kn:.4f}")
+        if ud is not None:
+            ud.append((d, ko, kn, float((yn - xo).abs().max()), len(idx)))
     return ("kurs " + ", ".join(dele) if dele else "kurs uaendret"), ""
 
 
-def _classify(repo: Path, path: str, base: pd.Timestamp | None) -> tuple[list[str], str]:
-    """Returnerer (fejl, note) for en fil med fjernede linjer."""
+def _kalenderdato(t: pd.Series, folder: str) -> pd.Series:
+    """Kursdato som kalenderdato: UTC for imbalance, dansk tid for de oevrige."""
+    t = pd.to_datetime(t)
+    if folder in KURSDATO_UTC:
+        return t.dt.date
+    return t.dt.tz_localize("UTC").dt.tz_convert("Europe/Copenhagen").dt.date
+
+
+def _kursgruppe(d):
+    """Loerdag og soendag hoerer til fredagens kurs."""
+    wd = d.weekday()
+    return d - timedelta(days=wd - 4) if wd >= 5 else d
+
+
+def _stak(df: pd.DataFrame, folder: str) -> pd.DataFrame:
+    """
+    Alle (EUR, DKK)-par i filen under hinanden, som strenge, med kursdato og
+    kursgruppe. Raekker hvor EUR eller DKK er tom indgaar ikke (kildens
+    foreloebige kvarterer).
+    """
+    t = pd.to_datetime(df[tcol_for(folder)], errors="coerce")
+    ok = t.notna()
+    kd = pd.Series(index=df.index, dtype=object)
+    if ok.any():
+        kd[ok] = _kalenderdato(t[ok], folder)
+    dele = []
+    for c in df.columns:
+        e = _eur_col(c, df.columns) if _is_dkk(c) else None
+        if e is None:
+            continue
+        m = ok & (df[c] != "") & (df[e] != "")
+        dele.append(pd.DataFrame({"t": t[m], "kd": kd[m], "E": df.loc[m, e],
+                                  "D": df.loc[m, c], "kol": c}))
+    if not dele:
+        return pd.DataFrame(columns=["t", "kd", "E", "D", "kol", "grp"])
+    s = pd.concat(dele, ignore_index=True)
+    s["grp"] = s.kd.map(_kursgruppe)
+    return s
+
+
+def _nyeste_grupper(df: pd.DataFrame, folder: str) -> list:
+    """De NYESTE_GRUPPER nyeste kursgrupper der findes i filen."""
+    t = pd.to_datetime(df[tcol_for(folder)], errors="coerce").dropna()
+    if t.empty:
+        return []
+    return sorted(set(_kalenderdato(t, folder).map(_kursgruppe)))[-NYESTE_GRUPPER:]
+
+
+def _kandidater(g: pd.DataFrame, metode: str) -> tuple[list | None, str, float]:
+    """
+    De 4-decimalers kurser der forklarer ALLE raekker i g, i eksakt decimalregning.
+
+    Returnerer (kurser, info, max |EUR|). kurser er None naar gruppen ikke kan
+    testes (ingen raekke med EUR != 0), og tom naar ingen kurs passer.
+    Kandidaterne kommer fra raekken med stoerst |EUR|: metoden "lig" giver een
+    (DKK/EUR), "interval" giver alle kurser i [(|DKK|-h)/|EUR|, (|DKK|+h)/|EUR|].
+    Hver kandidat proeves mod samtlige raekker. Ingen median, ingen margen.
+    """
+    try:
+        par = [(Decimal(e), Decimal(d)) for e, d in zip(g.E, g.D)]
+    except InvalidOperation:
+        return [], "ikke-numerisk vaerdi", 0.0
+    if any(not (e.is_finite() and d.is_finite()) for e, d in par):
+        return [], "ikke-numerisk vaerdi", 0.0
+    if any(e == 0 and d != 0 for e, d in par):
+        return [], "EUR = 0 med DKK != 0", 0.0
+    par = [(e, d) for e, d in par if e != 0]
+    if not par:
+        return None, "ingen raekker med EUR != 0", 0.0
+    e0, d0 = max(par, key=lambda p: abs(p[0]))
+    if metode == "lig":
+        kand = [(d0 / e0).quantize(KURS_TRIN, rounding=ROUND_HALF_UP)]
+        ok = [k for k in kand if all(d == e * k for e, d in par)]
+    else:
+        lo = int(((abs(d0) - HALV_ENHED) / abs(e0) / KURS_TRIN)
+                 .to_integral_value(rounding=ROUND_CEILING))
+        hi = int(((abs(d0) + HALV_ENHED) / abs(e0) / KURS_TRIN)
+                 .to_integral_value(rounding=ROUND_FLOOR))
+        lo = max(lo, 1)
+        if hi - lo + 1 > KURS_MAX_KANDIDATER:
+            lo = max(lo, int(Decimal(str(KURS_BAAND[0])) / KURS_TRIN))
+            hi = min(hi, int(Decimal(str(KURS_BAAND[1])) / KURS_TRIN))
+        kand = [v * KURS_TRIN for v in range(lo, hi + 1)]
+        ok = [k for k in kand if all(abs(d - e * k) <= HALV_ENHED for e, d in par)]
+    return ok, "", float(abs(e0))
+
+
+def _raekkekurs(e: Decimal, d: Decimal, metode: str):
+    """Den ene 4-decimalers kurs raekken bestemmer; None = flere, "x" = ingen."""
+    if metode == "lig":
+        k = (d / e).quantize(KURS_TRIN, rounding=ROUND_HALF_UP)
+        return k if e * k == d else "x"
+    if (d > 0) != (e > 0):
+        return "x" if abs(d) > HALV_ENHED else None
+    lo = ((abs(d) - HALV_ENHED) / abs(e) / KURS_TRIN).to_integral_value(rounding=ROUND_CEILING)
+    hi = ((abs(d) + HALV_ENHED) / abs(e) / KURS_TRIN).to_integral_value(rounding=ROUND_FLOOR)
+    if lo > hi:
+        return "x"
+    return lo * KURS_TRIN if lo == hi else None
+
+
+def _segmenttekst(raekker: list) -> str:
+    """
+    [(tid, kurs | None | "x")] -> "2 kurser — 7.4742 fra..til UTC (n raekker); ...".
+    Raekker der ikke bestemmer kursen (None) springes over; "x" taelles saerskilt.
+    """
+    raekker = sorted(raekker, key=lambda r: r[0])
+    seg, uden = [], [t for t, k in raekker if isinstance(k, str)]
+    for t, k in raekker:
+        if k is None or isinstance(k, str):
+            continue
+        if seg and seg[-1][0] == k:
+            seg[-1][2] = t
+            seg[-1][3].add(t)
+        else:
+            seg.append([k, t, t, {t}])
+    if not seg and not uden:
+        return "ingen faelles kurs, og ingen raekke bestemmer kursen entydigt"
+    n = len({k for k, *_ in seg})
+    tekst = [f"{k:.4f} {a:%Y-%m-%d %H:%M}..{b:%Y-%m-%d %H:%M} UTC ({len(ts)} raekker)"
+             for k, a, b, ts in seg[:6]]
+    if len(seg) > 6:
+        tekst.append(f"... og {len(seg) - 6} stykker til")
+    if uden:
+        tekst.append(f"{len(uden)} vaerdier uden nogen 4-decimalers kurs "
+                     f"(foerste {uden[0]:%Y-%m-%d %H:%M} UTC)")
+    hoved = f"{n} kurser" if n != 1 else "ingen faelles kurs"
+    return f"{hoved} — " + "; ".join(tekst)
+
+
+def _segmenter(g: pd.DataFrame, metode: str) -> str:
+    """Beskriv en kursgruppe uden faelles kurs: hvilke kurser, i hvilke tidsrum."""
+    r = []
+    for t, e, d in zip(g.t, g.E, g.D):
+        try:
+            e, d = Decimal(e), Decimal(d)
+        except InvalidOperation:
+            r.append((t, "x"))
+            continue
+        if e == 0:
+            if d != 0:
+                r.append((t, "x"))
+            continue
+        r.append((t, _raekkekurs(e, d, metode)))
+    return _segmenttekst(r)
+
+
+def _segmenter_median(t: pd.Series, e: pd.Series, d: pd.Series) -> str:
+    """Som _segmenter, for median-metoden: raekkens kurs er round(DKK/EUR, 4)."""
+    stor = e.abs() >= KURS_MIN_EUR
+    k = (d[stor] / e[stor]).round(4)
+    return _segmenttekst([(tt, Decimal(f"{kk:.4f}")) for tt, kk in zip(t[stor], k)])
+
+
+def _i_baand(k) -> bool:
+    return KURS_BAAND[0] <= float(k) <= KURS_BAAND[1]
+
+
+def _kurstekst(k: list | None) -> str:
+    if k is None:
+        return "?"
+    if not k:
+        return "flere"
+    return f"{k[0]:.4f}" if len(k) == 1 else f"{min(k):.4f}–{max(k):.4f}"
+
+
+def _foreloebig(gruppe, base: pd.Timestamp | None, nyeste: list) -> bool:
+    """Maa kursen for denne kursgruppe endnu blive revideret? Se KURSMETODE."""
+    if base is None:
+        return False
+    return (pd.Timestamp(gruppe) >= base - pd.Timedelta(days=FORELOEBIG_DOEGN)
+            and gruppe in nyeste)
+
+
+def _front_foraeldet(base: pd.Timestamp | None, filfront: pd.Timestamp) -> bool:
+    """Datafronten (spot/dmi) er mere end FRONT_SLACK_DOEGN aeldre end filens egen."""
+    return base is None or base < filfront - pd.Timedelta(days=FRONT_SLACK_DOEGN)
+
+
+def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
+                 new: pd.DataFrame, kurskol: dict, base, nyeste: list,
+                 foraeldet: bool, front_txt: str, dkk_max: float,
+                 stat: dict) -> tuple[list[str], list[str], float]:
+    """
+    Kurstesten for datasaet med eksakt kurs (imbalance, mfrr_cap, afrr).
+    Pr. kursgruppe med mindst een aendret DKK-vaerdi — alle filens DKK-kolonner
+    under eet, og alle raekker i gruppen i den nye fil, ikke kun de aendrede.
+    Returnerer (fejl, notedele, dkk_max).
+    """
+    fejl, dele = [], []
+    aendr: dict = {}
+    for c, (m, x, y, e, d, _eur) in kurskol.items():
+        tt = pd.to_datetime(pd.Series(x.index.get_level_values(0), index=x.index))
+        kd = _kalenderdato(tt, folder)
+        for i in x.index:
+            g = aendr.setdefault(_kursgruppe(kd[i]), {"kol": [], "t": set(),
+                                                      "kd": set(), "d": 0.0})
+            if c not in g["kol"]:
+                g["kol"].append(c)
+            g["t"].add(tt[i])
+            g["kd"].add(kd[i])
+            g["d"] = max(g["d"], abs(float(y[i] - x[i])))
+    so, sn = _stak(old, folder), _stak(new, folder)
+    for G in sorted(aendr):
+        g = aendr[G]
+        stat["testet"] += 1
+        hvor = "kursdato " + ", ".join(str(v) for v in sorted(g["kd"]))
+        if g["kd"] != {G}:
+            hvor += f" (kursgruppe {G})"
+        hvad = (f"{', '.join(g['kol'])} {len(g['t'])} raekker "
+                f"{min(g['t']):%Y-%m-%d %H:%M}..{max(g['t']):%Y-%m-%d %H:%M} UTC")
+        gn = sn[sn.grp == G]
+        kn, info, emax = _kandidater(gn, metode)
+        if kn is not None and not kn:
+            fejl.append(f"{path}: {hvor}: {_segmenter(gn, metode)}"
+                        + (f" [{info}]" if info else ""))
+            continue
+        if kn is None:
+            # Intet at teste kursen paa. DKK skal vaere 0 naar EUR er 0, saa en
+            # aegte aendring kan ikke lande her; graensen gaelder for en sikkerheds skyld.
+            stat["ikke_entydige"] += 1
+            if g["d"] > DKK_TOL:
+                fejl.append(f"{path}: {hvor}: max |Δ| {g['d']:.4g} > {DKK_TOL}, {info}")
+            else:
+                dkk_max = max(dkk_max, g["d"])
+                dele.append(f"{hvor}: {info}; kurs kan ikke testes")
+            continue
+        inde = [k for k in kn if _i_baand(k)]
+        if not inde:
+            fejl.append(f"{path}: {hvor}: kurs {_kurstekst(kn)} uden for ERM II-baandet")
+            continue
+        kn = inde
+        entydig = len(kn) == 1
+        if not entydig:
+            stat["ikke_entydige"] += 1
+        tvivl = "" if entydig else f" (ikke entydig, max |EUR| {emax:.2f})"
+        ko, _, _ = _kandidater(so[so.grp == G], metode)
+        if ko and set(ko) & set(kn):
+            # Ingen paaviselig kursaendring (fx en halv oere rundet den anden vej).
+            if g["d"] > DKK_TOL:
+                fejl.append(f"{path}: {hvor}: {hvad}, max |Δ| {g['d']:.4g} > {DKK_TOL} "
+                            f"med uaendret kurs {_kurstekst(kn)}")
+                continue
+            dkk_max = max(dkk_max, g["d"])
+            if not entydig:
+                dele.append(f"{hvor}: kurs ikke entydig: kandidater {_kurstekst(kn)}, "
+                            f"max |EUR| {emax:.2f}; kan ikke skelne gammel og ny kurs")
+            continue
+        skift = f"kurs {_kurstekst(ko)} -> {_kurstekst(kn)}{tvivl}"
+        if ko and len(ko) == 1 and entydig and abs(float(kn[0] / ko[0]) - 1) > KURS_REL_TOL:
+            fejl.append(f"{path}: {hvor}: kursspring {ko[0]:.4f} -> {kn[0]:.4f} "
+                        f"> {KURS_REL_TOL:.1%}")
+            continue
+        if foraeldet:
+            fejl.append(f"{path}: {hvor}: {front_txt}; {skift} kan ikke vurderes")
+            continue
+        if not _foreloebig(G, base, nyeste):
+            fejl.append(f"{path}: {hvor}: {skift}, men kursdatoen var endelig ved "
+                        f"forrige commit (datafront {base:%Y-%m-%d})")
+            continue
+        dkk_max = max(dkk_max, g["d"])
+        dele.append(f"{hvor}: {hvad}, {skift}, max |Δ| {g['d']:.3g}")
+    return fejl, dele, dkk_max
+
+
+def _kurs_median(path: str, kurskol: dict, base, nyeste: list, foraeldet: bool,
+                 front_txt: str, dkk_max: float,
+                 stat: dict) -> tuple[list[str], list[str], float]:
+    """
+    Kurstesten for datasaet uden eksakt kurs (spot): den hidtidige median-metode
+    paa de aendrede raekker, nu uanset |Δ|, plus kravet om foreloebig kursdato.
+    """
+    fejl, dele = [], []
+    for c, (m, x, y, e, d, eur) in kurskol.items():
+        tt = pd.Series(x.index.get_level_values(0), index=x.index)
+        ud: list = []
+        rev, hvorfor = _kursrevision(x, y, eur, tt, ud)
+        if rev is None:
+            grund = f"max |Δ| {d:.4g}" + (f" > {DKK_TOL}" if d > DKK_TOL else "")
+            fejl.append(f"{path}: {c} aendret i {int(m.sum())} raekker, {grund}, "
+                        f"ikke kursrevision: {hvorfor}")
+            continue
+        for dag, ko, kn, dmax, n in ud:
+            stat["testet"] += 1
+            hvor = f"kursdato {dag}"
+            if ko is None:
+                stat["ikke_entydige"] += 1
+                dkk_max = max(dkk_max, dmax)
+                dele.append(f"{hvor}: {c} {n} raekker, ingen raekker med |EUR| >= "
+                            f"{KURS_MIN_EUR}; kurs kan ikke testes")
+                continue
+            if f"{ko:.4f}" == f"{kn:.4f}":
+                if dmax > DKK_TOL:
+                    fejl.append(f"{path}: {hvor}: {c} {n} raekker, max |Δ| {dmax:.4g} > "
+                                f"{DKK_TOL} med uaendret kurs {kn:.4f}")
+                else:
+                    dkk_max = max(dkk_max, dmax)
+                continue
+            skift = f"kurs {ko:.4f} -> {kn:.4f}"
+            if foraeldet:
+                fejl.append(f"{path}: {hvor}: {front_txt}; {skift} kan ikke vurderes")
+                continue
+            if not _foreloebig(_kursgruppe(dag), base, nyeste):
+                fejl.append(f"{path}: {hvor}: {skift}, men kursdatoen var endelig ved "
+                            f"forrige commit (datafront {base:%Y-%m-%d})")
+                continue
+            dkk_max = max(dkk_max, dmax)
+            dele.append(f"{hvor}: {c} {n} raekker, {skift}, max |Δ| {dmax:.3g}")
+    return fejl, dele, dkk_max
+
+
+def _classify(repo: Path, path: str, base: pd.Timestamp | None,
+              stat: dict | None = None) -> tuple[list[str], str]:
+    """
+    Returnerer (fejl, note) for en fil med fjernede linjer.
+
+    DKK-aendringer med uaendret EUR skal bestaa kurstesten uanset stoerrelse:
+    hele kursgruppen i den nye fil har EN kurs, og er kursen en anden end foer,
+    skal gruppen vaere foreloebig. DKK_TOL gaelder kun aendringer der ikke
+    skyldes kursen (EUR ogsaa aendret, intet EUR-par, eller uaendret kurs).
+    `stat` taeller testede og ikke-entydige grupper.
+    """
+    if stat is None:
+        stat = {}
+    stat.setdefault("testet", 0)
+    stat.setdefault("ikke_entydige", 0)
     folder = path.split("/")[0]
     start = _window_start(base, folder)
     old = _head_csv(repo, path)
@@ -248,7 +633,8 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None) -> tuple[list[st
         fejl.append(f"{path}: aendringer foer tilbageblikket "
                     f"({t.min()} < {start})")
     dkk_max = 0.0
-    kurser: list[str] = []
+    dele: list[str] = []        # en del pr. revideret kursgruppe, til noten
+    kurskol: dict[str, tuple] = {}
     for c in a.columns:
         m = diff[c]
         if not m.any() or c in META_COLS:
@@ -257,35 +643,48 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None) -> tuple[list[st
         y = pd.to_numeric(b.loc[m, c], errors="coerce")
         if _is_dkk(c) and x.notna().all() and y.notna().all():
             d = float((y - x).abs().max())
-            if d <= DKK_TOL:
-                dkk_max = max(dkk_max, d)
-                continue
-            grund = f"max |Δ| {d:.4g} > {DKK_TOL}"
             e = _eur_col(c, a.columns)
             if e is None:
-                grund += ", intet EUR-par"
+                ikke_kurs = "intet EUR-par"
             elif diff.loc[m, e].any():
-                grund += f", {e} ogsaa aendret"
+                ikke_kurs = f"{e} ogsaa aendret"
+            elif pd.to_numeric(a.loc[m, e], errors="coerce").isna().any():
+                ikke_kurs = f"{e} ikke numerisk"
             else:
-                eur = pd.to_numeric(a.loc[m, e], errors="coerce")
-                if eur.isna().any():
-                    grund += f", {e} ikke numerisk"
-                else:
-                    tt = pd.Series(x.index.get_level_values(0), index=x.index)
-                    rev, hvorfor = _kursrevision(x, y, eur, tt)
-                    if rev is not None:
-                        dkk_max = max(dkk_max, d)
-                        kurser.append(f"{c}: {rev}")
-                        continue
-                    grund += f", ikke kursrevision: {hvorfor}"
-            fejl.append(f"{path}: {c} aendret i {int(m.sum())} raekker, {grund}")
+                kurskol[c] = (m, x, y, e, d,
+                              pd.to_numeric(a.loc[m, e], errors="coerce"))
+                continue
+            # Ikke en kursrevision: den absolutte graense gaelder som hidtil.
+            if d <= DKK_TOL:
+                dkk_max = max(dkk_max, d)
+            else:
+                fejl.append(f"{path}: {c} aendret i {int(m.sum())} raekker, "
+                            f"max |Δ| {d:.4g} > {DKK_TOL}, {ikke_kurs}")
         else:
             fejl.append(f"{path}: {c} aendret i {int(m.sum())} raekker "
                         f"(fx {a.loc[m, c].iloc[0]!r} -> {b.loc[m, c].iloc[0]!r})")
+
+    if kurskol:
+        metode = KURSMETODE.get(folder, "median")
+        filfront = pd.to_datetime(old[tcol_for(folder)], errors="coerce").max().normalize()
+        nyeste = _nyeste_grupper(old, folder)
+        foraeldet = _front_foraeldet(base, filfront)
+        front_txt = (f"datafront foraeldet (L={base:%Y-%m-%d}, filens front="
+                     f"{filfront:%Y-%m-%d})" if base is not None
+                     else f"datafront ukendt (filens front={filfront:%Y-%m-%d})")
+        if metode == "median":
+            f2, d2, dkk_max = _kurs_median(path, kurskol, base, nyeste, foraeldet,
+                                           front_txt, dkk_max, stat)
+        else:
+            f2, d2, dkk_max = _kurs_eksakt(path, folder, metode, old, new, kurskol,
+                                           base, nyeste, foraeldet, front_txt,
+                                           dkk_max, stat)
+        fejl.extend(f2)
+        dele.extend(d2)
     note = (f"{path}: {int(aendret.sum())} raekker genhentet "
             f"({t.min():%Y-%m-%d} til {t.max():%Y-%m-%d}), kun metadata og "
             f"DKK-omregning (max |Δ| {dkk_max:.3g})"
-            + (f"; {'; '.join(kurser)}" if kurser else ""))
+            + (f"; {'; '.join(dele)}" if dele else ""))
     return fejl, note
 
 
@@ -297,12 +696,22 @@ def check_no_deletions(repo: Path, r: Result) -> None:
     --force der har ramt bredere end vinduet — begge dele ser ud som gyldige
     filer bagefter. Undtagelserne: kildens revisioner i mfrr_act, og
     genstempling/DKK-omregning af raekker i tilbageblikket, herunder
-    kursrevisioner pr. dansk doegn (se ovenfor).
+    kursrevisioner af en foreloebig kursdato (se KURSMETODE).
     """
     out = subprocess.run(["git", "diff", "--numstat", "--"] + DATA_DIRS,
                          cwd=repo, capture_output=True, text=True).stdout
+    stat = {"testet": 0, "ikke_entydige": 0}
+
+    def taelling() -> None:
+        # Skrives ALTID, ogsaa naar tallene er 0: en kurstest der ikke kunne
+        # bestemme kursen maa ikke kunne bestaa uden at sige det.
+        tekst = (f"kurstest: {stat['testet']} grupper testet, "
+                 f"{stat['ikke_entydige']} ikke entydige")
+        (r.note if stat["ikke_entydige"] else r.ok)(tekst)
+
     if not out.strip():
         r.note("ingen aendringer i datafilerne")
+        taelling()
         return
     bad, noter = [], []
     base = _USAT
@@ -322,7 +731,7 @@ def check_no_deletions(repo: Path, r: Result) -> None:
             continue
         if base is _USAT:
             base = _frontier(repo)
-        fejl, note = _classify(repo, path, base)
+        fejl, note = _classify(repo, path, base, stat)
         if fejl:
             bad.extend(fejl)
         else:
@@ -337,6 +746,7 @@ def check_no_deletions(repo: Path, r: Result) -> None:
     else:
         n = len(out.strip().splitlines())
         r.ok(f"{n} filer aendret, kun tilfoejelser og tilladte genhentninger")
+    taelling()
 
 
 def check_gaps(repo: Path, r: Result) -> None:
@@ -537,6 +947,90 @@ def check_aargraenser(repo: Path, r: Result) -> None:
                 else:
                     r.ok(f"{folder}/{key} {y0}->{y1}: aarsgraensen haenger sammen")
 
+def check_kursgrupper(repo: Path, r: Result, alle_aar: bool = False) -> dict:
+    """
+    Helfilsscanning: enhver kursgruppe skal have EN kurs. Blokerer ikke.
+
+    Kontrollen af aendrede raekker ser kun det der bliver aendret. De kendte
+    dobbeltkurser (fx afrr 2026-11-23) opstod, fordi en foreloebig raekke ALDRIG
+    blev regnet om — der var ingen aendring at kontrollere. Den type kan kun ses
+    ved at laese hele filen. Indtil de kendte tilfaelde er repareret, er fundene
+    advarsler (SCAN_BLOKERER); exit-koden roeres ikke.
+
+    Spot scannes med median-metoden pr. dansk doegn (ikke eksakt). Ældre aarsfiler
+    end SCAN_AAR laeses ikke, medmindre alle_aar er sat.
+    """
+    import re
+    meld = r.fail if SCAN_BLOKERER else r.advarsel
+    tal = {"testet": 0, "flere_kurser": 0, "ikke_entydige": 0}
+    pr_fil: dict[str, int] = {}
+    for folder in sorted(KURSMETODE):
+        d = repo / folder
+        if not d.exists():
+            continue
+        metode = KURSMETODE[folder]
+        serier: dict[str, dict[int, Path]] = {}
+        for f in sorted(d.glob("*.csv")):
+            mm = re.match(r"(.+)_(\d{4})$", f.stem)
+            if mm and mm.group(1) in VEDLIGEHOLDTE.get(folder, set()):
+                serier.setdefault(mm.group(1), {})[int(mm.group(2))] = f
+        for key, aar in sorted(serier.items()):
+            valgte = sorted(aar) if alle_aar else sorted(aar)[-SCAN_AAR:]
+            for y in valgte:
+                f = aar[y]
+                navn = f"{folder}/{f.name}"
+                x = pd.read_csv(f, dtype=str, keep_default_na=False)
+                s = _stak(x, folder)
+                if s.empty:
+                    continue
+                foer = tal["flere_kurser"]
+                if metode == "median":
+                    s = s.assign(Ef=pd.to_numeric(s.E, errors="coerce"),
+                                 Df=pd.to_numeric(s.D, errors="coerce")).dropna(subset=["Ef", "Df"])
+                    for dag, g in s.groupby("kd"):
+                        tal["testet"] += 1
+                        stor = g.Ef.abs() >= KURS_MIN_EUR
+                        if not stor.any():
+                            tal["ikke_entydige"] += 1
+                            meld(f"{navn}: kursdato {dag}: ingen raekker med |EUR| >= "
+                                 f"{KURS_MIN_EUR}; kurs kan ikke testes")
+                            continue
+                        k = float((g.Df[stor] / g.Ef[stor]).median())
+                        rest = float((g.Df - g.Ef * k).abs().max())
+                        if rest > KURS_RES_TOL:
+                            tal["flere_kurser"] += 1
+                            meld(f"{navn}: kursdato {dag}: "
+                                 f"{_segmenter_median(g.t, g.Ef, g.Df)} "
+                                 f"[median-metoden, restafvigelse {rest:.3g}]")
+                else:
+                    for G, g in s.groupby("grp"):
+                        tal["testet"] += 1
+                        sidste = max(g.kd)
+                        hvor = f"kursdato {G}" + (f"..{sidste}" if sidste != G else "")
+                        kn, info, emax = _kandidater(g, metode)
+                        if kn is None:
+                            tal["ikke_entydige"] += 1
+                            meld(f"{navn}: {hvor}: {info}; kurs kan ikke testes")
+                        elif not kn:
+                            tal["flere_kurser"] += 1
+                            meld(f"{navn}: {hvor}: {_segmenter(g, metode)}"
+                                 + (f" [{info}]" if info else ""))
+                        elif not any(_i_baand(k) for k in kn):
+                            tal["flere_kurser"] += 1
+                            meld(f"{navn}: {hvor}: kurs {_kurstekst(kn)} uden for "
+                                 f"ERM II-baandet")
+                        elif len(kn) > 1:
+                            tal["ikke_entydige"] += 1
+                            meld(f"{navn}: {hvor}: kurs ikke entydig: kandidater "
+                                 f"{_kurstekst(kn)}, max |EUR| {emax:.2f}")
+                pr_fil[navn] = tal["flere_kurser"] - foer
+    tekst = (f"kursgrupper (hele filer): {tal['testet']} testet, "
+             f"{tal['flere_kurser']} uden faelles kurs, {tal['ikke_entydige']} ikke entydige")
+    (r.note if tal["flere_kurser"] or tal["ikke_entydige"] else r.ok)(tekst)
+    tal["pr_fil"] = pr_fil
+    return tal
+
+
 # Spot-praecisionen kontrolleres IKKE. Sysapp gemte spot afrundet til to
 # decimaler frem til et sted mellem 12. august og 6. september 2026 og har ikke
 # backfillet, saa en kontrol af hele serien ville vaere permanent roed. Maalt
@@ -557,6 +1051,7 @@ CHECKS = [
     ("aargraenser", check_aargraenser),
     ("mfrr_cap auction", check_mfrr_auction),
     ("dmi-akse", check_dmi_axis),
+    ("kursgrupper", check_kursgrupper),
 ]
 
 
@@ -650,129 +1145,341 @@ def selftest(repo: Path) -> int:
 
 def _selftest_deletions(repo: Path) -> bool:
     """
-    check_no_deletions laeser git, saa den testes i et lille git-repo med
-    spot, aFRR og DMI. To tilfaelde skal vaere GROENNE (den maalte genhentning
-    fra 2026-09-14 og kursrevisionen fra 2026-09-21); resten skal vaere roede.
+    check_no_deletions laeser git, saa den testes i et lille git-repo med spot,
+    DMI, aFRR, mFRR-kapacitet og imbalance for DK1.
+
+    Grundlaget klippes, saa datafronten L er en ONSDAG (W). Saa findes der
+    foreloebige kursgrupper i alle datasaet uanset hvilken ugedag selvtesten
+    koeres: imbalance W og W-1 (UTC), de oevrige det danske doegn W+1 (kun de
+    sidste timer af W) og W. Alt aeldre er endeligt.
     """
+    import contextlib
+    import io as _io
     import shutil
     import tempfile
-    filer = ["spot/DK1_2026.csv", "afrr/DK1_2026.csv", "dmi/fyn_2026.csv"]
 
-    def _dkk(x, delta):
-        return (pd.to_numeric(x) + delta).map(lambda v: f"{v:.6f}")
+    MAPPER = {"spot": "spot/DK1", "dmi": "dmi/fyn", "afrr": "afrr/DK1",
+              "mfrr_cap": "mfrr_cap/DK1", "imbalance": "imbalance/DK1"}
+    DAG = pd.Timedelta(days=1)
 
-    def genhentning(sp, af):
-        i = sp.index[-288:]
-        sp.loc[i, "updated_at"] = "2026-09-10 14:05:02"
-        sp.loc[i[:100], "spot_price_dkk"] = _dkk(sp.loc[i[:100], "spot_price_dkk"], 0.05)
-        j = af.index[-26:]
-        af.loc[j, "UpPriceDKK"] = _dkk(af.loc[j, "UpPriceDKK"], 0.006)
+    # nyeste aarsfil med mindst 28 doegn — i januar er aarets fil for kort
+    aar = None
+    for f in sorted((repo / "spot").glob("DK1_*.csv"), reverse=True):
+        tt = pd.to_datetime(pd.read_csv(f, usecols=["hour_utc"]).hour_utc, errors="coerce")
+        if (tt.max() - tt.min()) >= pd.Timedelta(days=28):
+            aar, slut = f.stem.rsplit("_", 1)[1], tt.max().normalize()
+            break
+    assert aar, "selftest: ingen spotfil med 28 doegn"
+    W = slut - DAG                       # sidste hele doegn foer filens sidste
+    while W.weekday() != 2:
+        W -= DAG
+    grund = {k: pd.read_csv(repo / f"{v}_{aar}.csv", dtype=str, keep_default_na=False)
+             for k, v in MAPPER.items()}
+    for k, x in grund.items():           # smaa filer: 45 doegn rigeligt til alle tilfaelde
+        t = pd.to_datetime(x[tcol_for(k)])
+        grund[k] = x[t >= W - 45 * DAG].reset_index(drop=True)
 
-    def _kursraekker(sp):
-        # 8 raekker i tilbageblikket, samme danske doegn, |EUR| >= 60, saa
-        # et kursspring paa 0,002 giver |Δ| > DKK_TOL og rammer kursreglen
-        t = sp.iloc[-288:]
-        eur = pd.to_numeric(t.spot_price_eur)
-        dag = (pd.to_datetime(t.hour_utc).dt.tz_localize("UTC")
-               .dt.tz_convert("Europe/Copenhagen").dt.date)
-        ok = eur.abs() >= 60
-        bedst = dag[ok].value_counts().index[0]
-        i = t.index[ok & (dag == bedst)][:8]
-        assert len(i) == 8, "selftest: for faa raekker med |EUR| >= 60"
-        return i, eur.loc[i], pd.to_numeric(sp.loc[i, "spot_price_dkk"])
+    def tid(x, k):
+        return pd.to_datetime(x[tcol_for(k)])
 
-    def kursrevision(sp, af):
-        # formen fra 2026-09-21: EUR uaendret, een ny kurs for doegnet
-        i, eur, dkk = _kursraekker(sp)
-        sp.loc[i, "spot_price_dkk"] = (eur * (dkk / eur + 0.002)).map(lambda v: f"{v:.6f}")
-        sp.loc[i, "updated_at"] = "2026-09-18 14:05:02"
+    def klip(d, front):
+        """Behold raekker til og med doegnet front[k] (UTC)."""
+        for k in d:
+            d[k] = d[k][tid(d[k], k) < front.get(k, W) + DAG].reset_index(drop=True)
 
-    def kurs_uensartet(sp, af):
-        i, eur, dkk = _kursraekker(sp)
-        fortegn = pd.Series([1, -1] * 4, index=i)
-        sp.loc[i, "spot_price_dkk"] = (eur * (dkk / eur + 0.002 * fortegn)).map(lambda v: f"{v:.6f}")
+    def maske(d, k, dato=None, gruppe=None):
+        kd = _kalenderdato(tid(d[k], k), k)
+        return (kd == dato) if dato is not None else (kd.map(_kursgruppe) == gruppe)
 
-    def kursspring(sp, af):
-        i, eur, dkk = _kursraekker(sp)
-        sp.loc[i, "spot_price_dkk"] = (dkk * 1.002).map(lambda v: f"{v:.6f}")
+    def fmt(v: Decimal, nd: int) -> str:
+        t = f"{v.quantize(Decimal(1).scaleb(-nd), rounding=ROUND_HALF_UP):f}".rstrip("0")
+        return t + "0" if t.endswith(".") else t
 
-    def tabt_raekke(sp, af):
-        sp.drop(sp.index[-50], inplace=True)
+    def kurs(d, k, m):
+        kn, _, _ = _kandidater(_stak(d[k][m], k), KURSMETODE[k])
+        assert kn and len(kn) == 1, f"selftest: {k} har ikke een kurs i de valgte raekker"
+        return kn[0]
 
-    def dkk_over_tol(sp, af):
+    def saet_kurs(d, k, m, ny):
+        """Regn alle DKK-kolonner om med kursen `ny` i raekkerne m. Returnerer antal aendrede."""
+        x, n = d[k], 0
+        nd = 2 if KURSMETODE[k] == "interval" else 6
+        for c in x.columns:
+            e = _eur_col(c, x.columns) if _is_dkk(c) else None
+            if e is None:
+                continue
+            for i in x.index[m & (x[c] != "") & (x[e] != "")]:
+                v = fmt(Decimal(x.at[i, e]) * ny, nd)
+                n += v != x.at[i, c]
+                x.at[i, c] = v
+        return n
+
+    def flyt_kurs(d, k, m, delta="0.0004"):
+        n = saet_kurs(d, k, m, kurs(d, k, m) + Decimal(delta))
+        assert n, f"selftest: {k} kursskift aendrede ingen raekker"
+
+    def spot_rk(d, dato, n=8):
+        sp = d["spot"]
+        m = maske(d, "spot", dato=dato)
+        eur = pd.to_numeric(sp.spot_price_eur, errors="coerce").abs()
+        i = eur[m].sort_values(ascending=False).index[:n]
+        assert len(i) >= 4 and eur[i].min() >= 5, "selftest: for faa spotraekker med |EUR| >= 5"
+        return i, pd.to_numeric(sp.loc[i, "spot_price_eur"]), pd.to_numeric(sp.loc[i, "spot_price_dkk"])
+
+    def spot_kurs(d, dato, delta, fortegn=None):
+        i, eur, dkk = spot_rk(d, dato)
+        f = 1 if fortegn is None else pd.Series(fortegn(len(i)), index=i)
+        d["spot"].loc[i, "spot_price_dkk"] = (eur * (dkk / eur + delta * f)).map(lambda v: f"{v:.6f}")
+
+    w, w1 = W.date(), (W + DAG).date()
+    man, soen = (W - 2 * DAG).date(), (W - 3 * DAG).date()
+
+    # --- groenne tilfaelde -------------------------------------------------
+    def genhentning(d):
+        # genstempling af tre doegn + den ugentlige omregning af det foreloebige
+        # danske doegn i spot og aFRR (formen fra 2026-09-14)
+        sp = d["spot"]
+        sp.loc[sp.index[-288:], "updated_at"] = "2026-09-10 14:05:02"
+        spot_kurs(d, w1, 0.0004)
+        flyt_kurs(d, "afrr", maske(d, "afrr", dato=w1))
+
+    def rev_spot(d):
+        spot_kurs(d, w, 0.002)
+
+    def rev_mfrr_cap(d):
+        flyt_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=w1))
+
+    def rev_imbalance(d):
+        flyt_kurs(d, "imbalance", maske(d, "imbalance", dato=w))
+
+    def halv_oere(d):
+        # en praecis halv oere rundet den anden vej: kursen er den samme
+        x = d["imbalance"]
+        for G in sorted(set(_kalenderdato(tid(x, "imbalance"), "imbalance").map(_kursgruppe)), reverse=True):
+            if G < (W - 12 * DAG).date():
+                break                     # skal ligge inde i tilbageblikket
+            m = maske(d, "imbalance", gruppe=G)
+            kn, _, _ = _kandidater(_stak(x[m], "imbalance"), "interval")
+            if not kn or len(kn) != 1:
+                continue
+            for i in x.index[m]:
+                e, v = x.at[i, "ImbalancePriceEUR"], x.at[i, "ImbalancePriceDKK"]
+                if e == "" or v == "":
+                    continue
+                p = Decimal(e) * kn[0]
+                if abs(Decimal(v) - p) == HALV_ENHED:
+                    x.at[i, "ImbalancePriceDKK"] = fmt(2 * p - Decimal(v), 2)
+                    return
+        raise AssertionError("selftest: ingen praecis halv oere i de seneste 12 doegn")
+
+    def smaa_eur_foer(d):
+        # imbalance-doegnet W med |EUR| <= 1: nabokurser kan ikke skelnes
+        x, m = d["imbalance"], maske(d, "imbalance", dato=w)
+        for c in x.columns:
+            e = _eur_col(c, x.columns) if _is_dkk(c) else None
+            if e is not None:
+                x.loc[m, e], x.loc[m, c] = "1.0", "7.47"
+        i = x.index[m][0]
+        x.at[i, "ImbalancePriceEUR"], x.at[i, "ImbalancePriceDKK"] = "0.5", "3.74"
+
+    def smaa_eur(d):
+        x = d["imbalance"]
+        x.at[x.index[maske(d, "imbalance", dato=w)][0], "ImbalancePriceDKK"] = "3.73"
+
+    # --- roede tilfaelde ---------------------------------------------------
+    def kurs_uensartet(d):
+        spot_kurs(d, w, 0.002, lambda n: [1, -1] * (n // 2) + [1] * (n % 2))
+
+    def kursspring(d):
+        i, eur, dkk = spot_rk(d, w)
+        d["spot"].loc[i, "spot_price_dkk"] = (dkk * 1.002).map(lambda v: f"{v:.6f}")
+
+    def spot_endelig(d):
+        spot_kurs(d, man, 0.002)
+
+    def tabt_raekke(d):
+        d["spot"].drop(d["spot"].index[-50], inplace=True)
+
+    def dkk_over_tol(d):
+        sp = d["spot"]
         i = sp.index[-10:]
-        sp.loc[i, "spot_price_dkk"] = _dkk(sp.loc[i, "spot_price_dkk"], 5.0)
+        sp.loc[i, "spot_price_dkk"] = (pd.to_numeric(sp.loc[i, "spot_price_dkk"]) + 5.0).map(lambda v: f"{v:.6f}")
 
-    def eur_aendret(sp, af):
+    def eur_aendret(d):
+        sp = d["spot"]
         i = sp.index[-10:]
-        sp.loc[i, "spot_price_eur"] = _dkk(sp.loc[i, "spot_price_eur"], 0.01)
+        sp.loc[i, "spot_price_eur"] = (pd.to_numeric(sp.loc[i, "spot_price_eur"]) + 0.01).map(lambda v: f"{v:.6f}")
 
-    def gammel_raekke(sp, af):
-        sp.loc[sp.index[-96 * 30], "updated_at"] = "2026-09-10 14:05:02"
+    def gammel_raekke(d):
+        d["spot"].loc[d["spot"].index[-96 * 30], "updated_at"] = "2026-09-10 14:05:02"
 
-    def talformat(sp, af):
+    def talformat(d):
+        af = d["afrr"]
         j = af.index[-5:]
-        # 90.0 -> 90: samme tal, andet format
-        af.loc[j, "UpDemandMW"] = af.loc[j, "UpDemandMW"].str.replace(
-            r"\.0$", "", regex=True)
+        af.loc[j, "UpDemandMW"] = af.loc[j, "UpDemandMW"].str.replace(r"\.0$", "", regex=True)
 
-    def maengde(sp, af):
-        j = af.index[-5:]
-        af.loc[j, "UpProcuredMW"] = "1.0"
+    def maengde(d):
+        d["afrr"].loc[d["afrr"].index[-5:], "UpProcuredMW"] = "1.0"
 
-    def byttet_om(sp, af):
-        a, b = sp.index[-3], sp.index[-2]
-        ra, rb = sp.loc[a].copy(), sp.loc[b].copy()
-        sp.loc[a], sp.loc[b] = rb, ra
+    def byttet_om(d):
+        sp = d["spot"]
+        p, q = sp.index[-3], sp.index[-2]
+        rp, rq = sp.loc[p].copy(), sp.loc[q].copy()
+        sp.loc[p], sp.loc[q] = rq, rp
 
+    def imb_eur_aendret(d):
+        # EUR og DKK aendret sammen med samme kurs: en datarevision, ikke en kursrevision
+        x, m = d["imbalance"], maske(d, "imbalance", dato=w)
+        k = kurs(d, "imbalance", m)
+        i = x.index[m & (x.ImbalancePriceEUR != "")][0]
+        ny = Decimal(x.at[i, "ImbalancePriceEUR"]) + 25
+        x.at[i, "ImbalancePriceEUR"], x.at[i, "ImbalancePriceDKK"] = fmt(ny, 2), fmt(ny * k, 2)
+
+    def imb_to_nye(d):
+        x, m = d["imbalance"], maske(d, "imbalance", dato=w)
+        k, foer = kurs(d, "imbalance", m), tid(x, "imbalance").dt.hour < 12
+        assert saet_kurs(d, "imbalance", m & foer, k + Decimal("0.0004"))
+        assert saet_kurs(d, "imbalance", m & ~foer, k + Decimal("0.0008"))
+
+    def imb_ikke_dkk(d):
+        x = d["imbalance"]
+        x.at[x.index[maske(d, "imbalance", dato=w)][0], "SatisfiedDemand"] = "12345.0"
+
+    def cap_uden_for_baand(d):
+        m = maske(d, "mfrr_cap", dato=w1)
+        assert saet_kurs(d, "mfrr_cap", m, Decimal("7.7000"))
+
+    def imb_enkelt_raekke(d):
+        x, m = d["imbalance"], maske(d, "imbalance", dato=w)
+        i = x.index[m & (x.ImbalancePriceDKK != "")][0]
+        x.at[i, "ImbalancePriceDKK"] = fmt(Decimal(x.at[i, "ImbalancePriceDKK"]) + Decimal("0.5"), 2)
+
+    def imb_soendag(d):
+        # soendag faar en anden kurs end fredag: to kurser i samme kursgruppe
+        flyt_kurs(d, "imbalance", maske(d, "imbalance", dato=soen))
+
+    def imb_endelig(d):
+        flyt_kurs(d, "imbalance", maske(d, "imbalance", dato=man))
+
+    def cap_endelig(d):
+        flyt_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=man))
+
+    def cap_lille_del(d):
+        # formen fra 2026-11-22 i mfrr_cap: |Δ| under 0,1, en del af et endeligt doegn
+        x, m = d["mfrr_cap"], maske(d, "mfrr_cap", dato=soen)
+        sent = tid(x, "mfrr_cap").dt.hour.between(4, 22)
+        k = kurs(d, "mfrr_cap", m)
+        assert saet_kurs(d, "mfrr_cap", m & sent, k + Decimal("0.0004"))
+
+    def cap_tredje_nyeste(d):
+        # W-1 opfylder G >= L-1, men er ikke blandt filens to nyeste kursgrupper
+        flyt_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=(W - DAG).date()))
+
+    foraeldet = {"spot": W - 3 * DAG, "dmi": W - 3 * DAG}
+
+    # (navn, sabotage, skal fejle, tekst der skal staa i fejl/note, klargoering, front)
     tilfaelde = [
-        ("genhentning 14/9 (skal vaere groen)", genhentning, False),
-        ("kursrevision 21/9 (skal vaere groen)", kursrevision, False),
-        ("kurs ikke ensartet i doegnet", kurs_uensartet, True),
-        ("kursspring > 0,1 %", kursspring, True),
-        ("tabt raekke", tabt_raekke, True),
-        ("DKK over tolerance", dkk_over_tol, True),
-        ("EUR aendret", eur_aendret, True),
-        ("aendring foer tilbageblik", gammel_raekke, True),
-        ("talformat aendret", talformat, True),
-        ("maengde aendret", maengde, True),
-        ("raekker byttet om", byttet_om, True),
+        ("genhentning med ugentlig omregning (groen)", genhentning, False, "kurs ", None, {}),
+        ("kursrevision spot, foreloebig (groen)", rev_spot, False, "kurs ", None, {}),
+        ("kursrevision mfrr_cap, hel foreloebig kursdato (groen)", rev_mfrr_cap, False, "kurs ", None, {}),
+        ("kursrevision imbalance, hel foreloebig kursdato (groen)", rev_imbalance, False, "kurs ", None, {}),
+        ("halv oere rundet den anden vej (groen)", halv_oere, False, None, None, {}),
+        ("imbalance |EUR| <= 1: kurs ikke entydig (groen, med note)", smaa_eur, False,
+         "kurs ikke entydig", smaa_eur_foer, {}),
+        ("kurs ikke ensartet i doegnet (spot)", kurs_uensartet, True, "ikke kursrevision", None, {}),
+        ("kursspring > 0,1 % (spot)", kursspring, True, "kursspring", None, {}),
+        ("spot: revision af endelig kursdato", spot_endelig, True, "endelig", None, {}),
+        ("tabt raekke", tabt_raekke, True, "tabte raekker", None, {}),
+        ("DKK over tolerance", dkk_over_tol, True, None, None, {}),
+        ("EUR aendret (spot)", eur_aendret, True, "spot_price_eur", None, {}),
+        ("aendring foer tilbageblik", gammel_raekke, True, "tilbageblikket", None, {}),
+        ("talformat aendret", talformat, True, "UpDemandMW", None, {}),
+        ("maengde aendret", maengde, True, "UpProcuredMW", None, {}),
+        ("raekker byttet om", byttet_om, True, None, None, {}),
+        ("K1.5-1 EUR aendret (imbalance)", imb_eur_aendret, True, "ImbalancePriceEUR", None, {}),
+        ("K1.5-2 to nye kurser i samme kursgruppe", imb_to_nye, True, "2 kurser", None, {}),
+        ("K1.5-3 ikke-DKK-kolonne aendret", imb_ikke_dkk, True, "SatisfiedDemand", None, {}),
+        ("K1.5-4 kurs uden for baandet", cap_uden_for_baand, True, "ERM II", None, {}),
+        ("K1.5-5 een raekke |Δ| > 0,1 uden kursforklaring", imb_enkelt_raekke, True, "kurs", None, {}),
+        ("K1.5-6 soendag med anden kurs end fredag", imb_soendag, True, "2 kurser", None, {}),
+        ("K1.5-7 revision af endelig kursdato (imbalance)", imb_endelig, True, "endelig", None, {}),
+        ("K1.5-7 revision af endelig kursdato (mfrr_cap)", cap_endelig, True, "endelig", None, {}),
+        ("K1.5-8 lille revision af del af endeligt doegn (mfrr_cap)", cap_lille_del, True, "2 kurser", None, {}),
+        ("T1 tredje nyeste kursgruppe er ikke foreloebig", cap_tredje_nyeste, True, "endelig", None, {}),
+        ("T1 foraeldet datafront: revision af nyeste kursdato", rev_mfrr_cap, True,
+         "datafront foraeldet", None, foraeldet),
     ]
     ok = True
+    g = ["git", "-c", "user.name=selftest", "-c", "user.email=s@t"]
+    for navn, fn, skal_fejle, tekst, foer, front in tilfaelde:
+        base = Path(tempfile.mkdtemp())
+        try:
+            d = {k: x.copy() for k, x in grund.items()}
+            klip(d, front)
+            if foer:
+                foer(d)
+            for k, x in d.items():
+                (base / MAPPER[k]).parent.mkdir(parents=True, exist_ok=True)
+                x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
+            subprocess.run(g + ["init", "-q"], cwd=base, check=True)
+            subprocess.run(g + ["add", "."], cwd=base, check=True)
+            subprocess.run(g + ["commit", "-q", "-m", "base"], cwd=base, check=True)
+            fn(d)
+            for k, x in d.items():
+                x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
+            r = Result()
+            with contextlib.redirect_stdout(_io.StringIO()):
+                check_no_deletions(base, r)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        roed = bool(r.fails)
+        linjer = r.fails if roed else r.notes
+        fundet = tekst is None or any(tekst in x for x in linjer)
+        godt = roed == skal_fejle and fundet
+        forventet = "ROED" if skal_fejle else "GROEN"
+        hvorfor = ("godt" if godt else
+                   f"FORKERT, forventet {forventet}" if roed != skal_fejle else
+                   f"FORKERT, mangler teksten {tekst!r}")
+        print(f"  {'ingen slettede linjer':24s} {navn}: {'ROED' if roed else 'GROEN'} ({hvorfor})")
+        if not godt or roed:
+            for x in r.fails:
+                print(f"      {x}")
+        if not godt and not roed:
+            for x in r.notes:
+                print(f"      note: {x}")
+        ok &= godt
+
+    # Helfilsscanningen: en advarsel der ikke kan fremkaldes, bevogter ingenting.
     base = Path(tempfile.mkdtemp())
     try:
-        src = base / "src"
-        for f in filer:
-            (src / f).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(repo / f, src / f)
-        g = ["git", "-c", "user.name=selftest", "-c", "user.email=s@t"]
-        subprocess.run(g + ["init", "-q"], cwd=src, check=True)
-        subprocess.run(g + ["add", "."], cwd=src, check=True)
-        subprocess.run(g + ["commit", "-q", "-m", "base"], cwd=src, check=True)
-        for navn, fn, skal_fejle in tilfaelde:
-            subprocess.run(["git", "checkout", "-q", "--", "."], cwd=src, check=True)
-            sp = pd.read_csv(src / filer[0], dtype=str, keep_default_na=False)
-            af = pd.read_csv(src / filer[1], dtype=str, keep_default_na=False)
-            fn(sp, af)
-            sp.to_csv(src / filer[0], index=False)
-            af.to_csv(src / filer[1], index=False)
+        d = {k: x.copy() for k, x in grund.items()}
+        klip(d, {})
+
+        def scan() -> tuple[set[str], int]:
+            for k, x in d.items():
+                (base / MAPPER[k]).parent.mkdir(parents=True, exist_ok=True)
+                x.to_csv(base / f"{MAPPER[k]}_{aar}.csv", index=False)
             r = Result()
-            import contextlib, io as _io
             with contextlib.redirect_stdout(_io.StringIO()):
-                check_no_deletions(src, r)
-            roed = bool(r.fails)
-            godt = roed == skal_fejle
-            forventet = "ROED" if skal_fejle else "GROEN"
-            print(f"  {'ingen slettede linjer':24s} {navn}: "
-                  f"{'ROED' if roed else 'GROEN'} "
-                  f"({'godt' if godt else 'FORKERT, forventet ' + forventet})")
-            if not godt or roed:
-                for x in r.fails:
-                    print(f"      {x}")
-            ok &= godt
+                check_kursgrupper(base, r)
+            return set(r.advarsler), len(r.fails)
+
+        foer_adv, _ = scan()
+        cap_lille_del(d)
+        imb_soendag(d)
+        spot_kurs(d, man, 0.002, lambda n: [1] * (n // 2) + [0] * (n - n // 2))
+        efter_adv, n_fejl = scan()
     finally:
         shutil.rmtree(base, ignore_errors=True)
-    return ok
+    nye = efter_adv - foer_adv
+    ramt = {k for k in ("mfrr_cap/", "imbalance/", "spot/") if any(x.startswith(k) for x in nye)}
+    godt = len(ramt) == 3 and (n_fejl == 0) == (not SCAN_BLOKERER)
+    print(f"  {'kursgrupper':24s} to kurser i tre datasaet: {len(nye)} nye advarsler, "
+          f"{n_fejl} fejl ({'godt' if godt else 'FORKERT, forventet advarsel i mfrr_cap, imbalance og spot uden fejl'})")
+    if not godt:
+        for x in sorted(nye):
+            print(f"      {x}")
+    return ok and godt
 
 
 def main() -> int:
@@ -796,10 +1503,11 @@ def main() -> int:
             continue
         fn(repo, r)
     print()
+    adv = f" ({len(r.advarsler)} advarsler)" if r.advarsler else ""
     if r.fails:
-        print(f"{len(r.fails)} fejl — COMMIT IKKE. Et menneske skal se paa det.")
+        print(f"{len(r.fails)} fejl — COMMIT IKKE. Et menneske skal se paa det.{adv}")
         return 1
-    print("Alle kontroller bestaaet — commit forsvarligt.")
+    print(f"Alle kontroller bestaaet — commit forsvarligt.{adv}")
     return 0
 
 
