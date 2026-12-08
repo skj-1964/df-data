@@ -386,6 +386,20 @@ def _stemmer(es: str, ds: str, k: Decimal, metode: str) -> bool:
     return abs(d - e * k) <= _halv_enhed(d, "0.005") + k * he
 
 
+# --tilbageblik-fra (K6, 2026-12-08): manuel reparation af gamle kursrettelser.
+# Tilbageblikket (LOOKBACK_*) er vaernet mod en genhentning der rammer for
+# bredt, og det afviser ogsaa en bevidst reparation af et doegn fra august.
+# Flaget flytter graensen tilbage til en dato for EN koersel, men kun for det
+# ene der kan bevises udefra: en DKK-vaerdi med uaendret EUR, som efter
+# aendringen stemmer med ECB-kursen for kursdatoen. Alt andet foer den normale
+# graense (anden kolonne, EUR aendret, kurs der ikke er ECB's, ingen ECB-kurs,
+# raekker foer flagets dato) er FEJL som uden flaget. cron_update.sh bruger
+# ikke flaget. None = slaaet fra, og saa er kontrollen uaendret.
+TILBAGEBLIK_FRA: pd.Timestamp | None = None
+TILBAGEBLIK_KUN = ("--tilbageblik-fra daekker kun DKK-aendringer med uaendret EUR "
+                   "der stemmer med ECB-kursen")
+
+
 _USAT = object()      # "endnu ikke beregnet", til forskel fra "findes ikke"
 
 
@@ -665,7 +679,8 @@ def _front_foraeldet(base: pd.Timestamp | None, filfront: pd.Timestamp) -> bool:
 def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
                  new: pd.DataFrame, kurskol: dict, base, nyeste: list,
                  foraeldet: bool, front_txt: str, dkk_max: float,
-                 stat: dict) -> tuple[list[str], list[str], float]:
+                 stat: dict, godkendt: set | None = None
+                 ) -> tuple[list[str], list[str], float]:
     """
     Kurstesten for datasaet med eksakt kurs (imbalance, mfrr_cap, afrr).
     Pr. kursgruppe med mindst een aendret DKK-vaerdi — alle filens DKK-kolonner
@@ -706,6 +721,8 @@ def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
                 # Raekker i gruppen der IKKE blev aendret og stadig har en anden
                 # kurs, melder check_kursgrupper som advarsel.
                 stat["mod_ecb"] += 1
+                if godkendt is not None:
+                    godkendt.add(G)
                 dkk_max = max(dkk_max, g["d"])
                 dele.append(f"{hvor}: {hvad}, stemmer med ECB-kursen "
                             f"{_kurstekst(sorted(set(ks.values())))}, max |Δ| {g['d']:.3g}")
@@ -766,7 +783,8 @@ def _kurs_eksakt(path: str, folder: str, metode: str, old: pd.DataFrame,
 
 def _kurs_median(path: str, kurskol: dict, base, nyeste: list, foraeldet: bool,
                  front_txt: str, dkk_max: float,
-                 stat: dict) -> tuple[list[str], list[str], float]:
+                 stat: dict, godkendt: set | None = None
+                 ) -> tuple[list[str], list[str], float]:
     """
     Kurstesten for datasaet uden eksakt kurs (spot): den hidtidige median-metode
     paa de aendrede raekker, nu uanset |Δ|, plus kravet om foreloebig kursdato.
@@ -792,6 +810,8 @@ def _kurs_median(path: str, kurskol: dict, base, nyeste: list, foraeldet: bool,
                         godk[p] = True
                     stat["testet"] += 1
                     stat["mod_ecb"] += 1
+                    if godkendt is not None:
+                        godkendt.add((c, dag))
                     dmax = max(float(delta[p]) for p in pos)
                     dkk_max = max(dkk_max, dmax)
                     dele.append(f"kursdato {dag}: {c} {len(pos)} raekker, stemmer med "
@@ -857,6 +877,7 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
     stat.setdefault("kan_ikke_testes", 0)
     stat.setdefault("mod_ecb", 0)
     stat.setdefault("ecb_mangler", 0)
+    stat.setdefault("via_flag", 0)
     folder = path.split("/")[0]
     start = _window_start(base, folder)
     old = _head_csv(repo, path)
@@ -883,15 +904,38 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
                         "(raekkefoelge eller format)")
         return fejl, ""
     t = pd.to_datetime(pd.Index(a.index[aendret].get_level_values(0)))
+    gamle = None                # aendrede raekker foer tilbageblikket; kun med flaget
+    flag_fejl: list[str] = []
+    flag_pos = len(fejl)
     if start is None or t.min() < start:
-        fejl.append(f"{path}: aendringer foer tilbageblikket "
-                    f"({t.min()} < {start})")
+        if TILBAGEBLIK_FRA is None or start is None:
+            fejl.append(f"{path}: aendringer foer tilbageblikket "
+                        f"({t.min()} < {start})")
+        elif t.min() < TILBAGEBLIK_FRA:
+            fejl.append(f"{path}: aendringer foer --tilbageblik-fra "
+                        f"({t.min()} < {TILBAGEBLIK_FRA:%Y-%m-%d})")
+        else:
+            # Se TILBAGEBLIK_FRA. Hver aendret celle i disse raekker skal ende
+            # i kurstesten OG blive godkendt mod ECB; alt andet samles i
+            # flag_fejl og saettes ind hvor tilbageblik-fejlen ellers stod.
+            tid_a = pd.to_datetime(pd.Index(a.index.get_level_values(0)))
+            gamle = aendret.to_numpy() & (tid_a < start)
+
+    def foer_graensen(m) -> int:
+        return 0 if gamle is None else int((m.to_numpy() & gamle).sum())
+
     dkk_max = 0.0
     dele: list[str] = []        # en del pr. revideret kursgruppe, til noten
     kurskol: dict[str, tuple] = {}
     for c in a.columns:
         m = diff[c]
-        if not m.any() or c in META_COLS:
+        if not m.any():
+            continue
+        if c not in kurskol and foer_graensen(m):
+            # foreloebig: fjernes igen nedenfor, hvis kolonnen naar kurstesten
+            flag_fejl.append(f"{path}: {c} aendret i {foer_graensen(m)} raekker foer "
+                             f"tilbageblikket ({start}); {TILBAGEBLIK_KUN}")
+        if c in META_COLS:
             continue
         x = pd.to_numeric(a.loc[m, c], errors="coerce")
         y = pd.to_numeric(b.loc[m, c], errors="coerce")
@@ -908,6 +952,8 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
                 kurskol[c] = (m, x, y, e, d,
                               pd.to_numeric(a.loc[m, e], errors="coerce"),
                               b.loc[m, c], b.loc[m, e])
+                if foer_graensen(m):
+                    flag_fejl.pop()     # afgoeres af kurstesten mod ECB nedenfor
                 continue
             # Ikke en kursrevision: den absolutte graense gaelder som hidtil.
             if d <= DKK_TOL:
@@ -927,15 +973,32 @@ def _classify(repo: Path, path: str, base: pd.Timestamp | None,
         front_txt = (f"datafront foraeldet (L={base:%Y-%m-%d}, filens front="
                      f"{filfront:%Y-%m-%d})" if base is not None
                      else f"datafront ukendt (filens front={filfront:%Y-%m-%d})")
+        godkendt: set = set()
         if metode == "median":
             f2, d2, dkk_max = _kurs_median(path, kurskol, base, nyeste, foraeldet,
-                                           front_txt, dkk_max, stat)
+                                           front_txt, dkk_max, stat, godkendt)
         else:
             f2, d2, dkk_max = _kurs_eksakt(path, folder, metode, old, new, kurskol,
                                            base, nyeste, foraeldet, front_txt,
-                                           dkk_max, stat)
+                                           dkk_max, stat, godkendt)
         fejl.extend(f2)
         dele.extend(d2)
+        if gamle is not None:
+            kd_a = list(_kalenderdato(pd.Series(tid_a), folder))
+            via, afvist = set(), set()
+            for c, tup in kurskol.items():
+                for p_ in (tup[0].to_numpy() & gamle).nonzero()[0]:
+                    noegle = (c, kd_a[p_]) if metode == "median" else _kursgruppe(kd_a[p_])
+                    (via if noegle in godkendt else afvist).add(
+                        kd_a[p_] if metode == "median" else noegle)
+            for G in sorted(afvist):
+                flag_fejl.append(f"{path}: kursdato {G}: DKK-aendring foer tilbageblikket "
+                                 f"({start}) er ikke godkendt mod ECB; {TILBAGEBLIK_KUN}")
+            stat["via_flag"] += len(via - afvist)
+            if via - afvist:
+                dele.append(f"{len(via - afvist)} kursgrupper foer tilbageblikket godkendt "
+                            f"mod ECB via --tilbageblik-fra {TILBAGEBLIK_FRA:%Y-%m-%d}")
+    fejl[flag_pos:flag_pos] = flag_fejl
     note = (f"{path}: {int(aendret.sum())} raekker genhentet "
             f"({t.min():%Y-%m-%d} til {t.max():%Y-%m-%d}), kun metadata og "
             f"DKK-omregning (max |Δ| {dkk_max:.3g})"
@@ -956,7 +1019,7 @@ def check_no_deletions(repo: Path, r: Result) -> None:
     out = subprocess.run(["git", "diff", "--numstat", "--"] + DATA_DIRS,
                          cwd=repo, capture_output=True, text=True).stdout
     stat = {"testet": 0, "ikke_entydige": 0, "kan_ikke_testes": 0,
-            "mod_ecb": 0, "ecb_mangler": 0}
+            "mod_ecb": 0, "ecb_mangler": 0, "via_flag": 0}
 
     def taelling() -> None:
         # Skrives ALTID, ogsaa naar tallene er 0: en kurstest der ikke kunne
@@ -967,8 +1030,12 @@ def check_no_deletions(repo: Path, r: Result) -> None:
                  f"{stat['ecb_mangler']} uden ECB-kurs, "
                  f"{stat['ikke_entydige']} ikke entydige, "
                  f"{stat['kan_ikke_testes']} kan ikke testes; {ECB.status}")
+        if TILBAGEBLIK_FRA is not None:
+            # Flaget maa aldrig vaere usynligt: dato og antal staar her hver gang.
+            tekst += (f"; --tilbageblik-fra {TILBAGEBLIK_FRA:%Y-%m-%d}: "
+                      f"{stat['via_flag']} kursgrupper foer tilbageblikket godkendt mod ECB")
         (r.note if stat["ikke_entydige"] or stat["kan_ikke_testes"] or ECB.svigtet
-         else r.ok)(tekst)
+         or TILBAGEBLIK_FRA is not None else r.ok)(tekst)
 
     if not out.strip():
         r.note("ingen aendringer i datafilerne")
@@ -2084,6 +2151,78 @@ def _selftest_deletions(repo: Path) -> bool:
                any("kan fjernes" in x for x in n_rettet), sorted(n_rettet))
     ok &= meld("(c) samme raekker uden post paa listen: advarsel",
                len(a_uden) == 1 and all(x.startswith("spot/") for x in a_uden), sorted(a_uden))
+
+    # ===================== K6: --tilbageblik-fra ===========================
+    # En bankdag tre uger foer datafronten: foer tilbageblikket (14 + 1 doegn).
+    gml = next((x.date() for x in (W - n * DAG for n in range(21, 27))
+                if _bankdag(x.date()) == x.date() and x.date() in syn), None)
+    assert gml, "selftest: ingen bankdag med entydig kurs 21-26 doegn foer datafronten"
+    K_gml = syn[gml]
+    FRA_OK, FRA_SENT = W - 35 * DAG, pd.Timestamp(gml) + 2 * DAG
+
+    def med_flag(fra, fn, foer, ecb: bool = True) -> Result:
+        global TILBAGEBLIK_FRA
+        (ecb_til if ecb else ecb_fra)()
+        TILBAGEBLIK_FRA = fra
+        try:
+            return koer(fn, foer)
+        finally:
+            TILBAGEBLIK_FRA = None
+
+    def gml_foraeldet(d):
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=gml), K_gml - GAL)
+
+    def gml_rettet(d):
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=gml), K_gml)
+
+    def gml_rettet_forkert(d):
+        assert saet_kurs(d, "mfrr_cap", maske(d, "mfrr_cap", dato=gml), K_gml + GAL)
+
+    def gml_rettet_og_maengde(d):
+        gml_rettet(d)
+        x = d["mfrr_cap"]
+        x.at[x.index[maske(d, "mfrr_cap", dato=gml)][0], "UpProcuredMW"] = "12345.0"
+
+    def gml_rettet_og_eur(d):
+        # EUR og DKK aendret sammen med ECB-kursen: en datarevision, ikke en kursrettelse
+        gml_rettet(d)
+        x = d["mfrr_cap"]
+        i = x.index[maske(d, "mfrr_cap", dato=gml) & (x.UpPriceEUR != "")][0]
+        ny = Decimal(x.at[i, "UpPriceEUR"]) + 1
+        x.at[i, "UpPriceEUR"], x.at[i, "UpPriceDKK"] = fmt(ny, 2), fmt(ny * K_gml, 6)
+
+    def gml_imb_foraeldet(d):
+        assert saet_kurs(d, "imbalance", maske(d, "imbalance", dato=gml), K_gml - GAL)
+
+    def gml_imb_rettet(d):
+        assert saet_kurs(d, "imbalance", maske(d, "imbalance", dato=gml), K_gml)
+
+    # (navn, flag, klargoering, aendring, ECB, roed, tekst i fejl/note)
+    flagtilf = [
+        ("1 ECB-godkendt DKK-aendring foer graensen, med flag (mfrr_cap)",
+         FRA_OK, gml_foraeldet, gml_rettet, True, False, "via --tilbageblik-fra"),
+        ("1 ECB-godkendt DKK-aendring foer graensen, med flag (imbalance)",
+         FRA_OK, gml_imb_foraeldet, gml_imb_rettet, True, False, "via --tilbageblik-fra"),
+        ("2 det samme uden flag", None, gml_foraeldet, gml_rettet, True, True,
+         "aendringer foer tilbageblikket"),
+        ("3 ikke-DKK-kolonne aendret foer graensen, med flag",
+         FRA_OK, gml_foraeldet, gml_rettet_og_maengde, True, True, "UpProcuredMW aendret i 1 raekker foer"),
+        ("4 DKK-aendring der ikke stemmer med ECB foer graensen, med flag",
+         FRA_OK, gml_foraeldet, gml_rettet_forkert, True, True, "ikke godkendt mod ECB"),
+        ("5 aendring foer flagets dato", FRA_SENT, gml_foraeldet, gml_rettet, True, True,
+         "foer --tilbageblik-fra"),
+        ("EUR aendret sammen med DKK foer graensen, med flag",
+         FRA_OK, gml_foraeldet, gml_rettet_og_eur, True, True, "UpPriceEUR aendret i 1 raekker foer"),
+        ("flag uden ECB-kurser: intet kan godkendes",
+         FRA_OK, gml_foraeldet, gml_rettet, False, True, "ikke godkendt mod ECB"),
+    ]
+    for navn, fra, foer, fn, ecb, roed, tekst in flagtilf:
+        r = med_flag(fra, fn, foer, ecb)
+        godt, det = dom(r, roed, tekst)
+        if fra is not None:
+            # flaget skal altid kunne ses i taellelinjen, med dato
+            godt &= any("kurstest:" in x and f"--tilbageblik-fra {fra:%Y-%m-%d}" in x for x in r.notes)
+        ok &= meld(f"--tilbageblik-fra: {navn}: {'ROED' if r.fails else 'GROEN'}", godt, det)
     ecb_fra()
     return ok
 
@@ -2100,6 +2239,11 @@ def main() -> int:
                          "at hente den (regression, selftest, ingen netadgang).")
     ap.add_argument("--uden-ecb", action="store_true",
                     help="Slaa kurstesten mod ECB fra: kun de hidtidige regler.")
+    ap.add_argument("--tilbageblik-fra", metavar="YYYY-MM-DD", type=date.fromisoformat,
+                    help="KUN manuel reparation: godkend DKK-aendringer med uaendret "
+                         "EUR der stemmer med ECB-kursen, tilbage til denne dato "
+                         "(UTC). Alt andet foer tilbageblikket er stadig FEJL. "
+                         "Bruges ikke af cron_update.sh.")
     a = ap.parse_args()
     repo = Path(a.repo).resolve()
 
@@ -2113,6 +2257,11 @@ def main() -> int:
 
     print(f"=== verify_update: {repo} ===")
     r = Result()
+    if a.tilbageblik_fra is not None:
+        global TILBAGEBLIK_FRA
+        TILBAGEBLIK_FRA = pd.Timestamp(a.tilbageblik_fra)
+        r.note(f"--tilbageblik-fra {a.tilbageblik_fra}: manuel reparation. "
+               f"{TILBAGEBLIK_KUN[len('--tilbageblik-fra '):]}, tilbage til denne dato")
     for navn, fn in CHECKS:
         if a.rebuild and fn is check_no_deletions:
             r.note("--rebuild: slettede linjer kontrolleres ikke")
