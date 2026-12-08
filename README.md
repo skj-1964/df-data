@@ -26,6 +26,8 @@ df-data/
 
 ## Datadækning
 
+Rettelser af allerede offentliggjorte data og kendte afvigelser i kilden står i [`RETTELSER.md`](RETTELSER.md).
+
 Aktuelle dækningsgrænser (se `DATA_VERSION.md` for præcise datoer pr. kørsel):
 
 | Datasæt | Områder | Periode |

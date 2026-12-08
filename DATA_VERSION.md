@@ -4,7 +4,7 @@ Dette dokument viser den aktuelle datadækning i repo'et. Opdateres af `scripts/
 
 ## Seneste opdatering
 
-**2026-12-07** — automatisk opdatering (kilde: `sysapp`)
+**2026-12-08** — automatisk opdatering (kilde: `sysapp`)
 
 ## Dækning pr. dataset
 
